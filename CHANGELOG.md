@@ -2,6 +2,10 @@
 
 All notable changes to SOLSTICE (`solstice-spatial`).
 
+## v0.7.1 — 2026-12-17
+
+- Cross-fit exact-permutation spatial null gate with smooth soft-sphere row bounding, per-sample `var_A`, and zero-variance guard in `domains.py` (#7, @birnayt): `0/642` false `K > 1` on adversarial nulls (shuffled 250/500-spot DLPFC `9/16, 11/16 -> 0/16, 0/16`), `10/10` real tissues exact `1.000` label match, `1M × 5k` sparse auto-`K` `ARI = 0.9996` (`16.80 GB` peak RSS).
+
 ## v0.7.0 — 2026-12-17
 
 - **Full-nuisance Harville REML & matrix-free all-gene CCC:** Exact α = 0 OLS FWL orthogonalization, full-nuisance Harville profile-REML on unprojected targets with 95% CI variance maximization, Nyquist-hybrid SPDE–DEC / 2× FFT quadrature, shift-invariant `w_het`, direct `G0` contact fields, and a matrix-free all-gene ACAT score test cutting 1M × 5k sparse default CCC peak RSS from 58.18 GB to 19.91 GB and cutting 1,600–2,500-cell smooth-GRF false positives to 1.5–2.2% (0.3% at FDR).
