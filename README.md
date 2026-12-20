@@ -4,6 +4,8 @@
 
 **Spatial Operator Learning for Signaling, Tissue Interfaces & Cellular Ecosystems**
 
+> **Known issues (0.7.2):** Results depend on gene order (shuffling gene order changes SVG p-values by up to 0.79, flips 10 to 25 of 500 calls at q < 0.05, and shifts domains). Minority-expressed genes are falsely called where depth varies (148 to 200 of 200 on a 30%-expressed null under a 5x block or 10x gradient; 0 to 3 in 0.7.1). Fix in progress for 0.7.3.
+
 https://github.com/user-attachments/assets/cd3b07a4-be65-427e-be07-d0072885326e
 
 *SOLSTICE — The distance between two cells (4:33 explainer; [full 1080p60 master MP4](https://github.com/openevidence/solstice/releases/download/v0.4.0/SOLSTICE_explainer_1080p60.mp4)).*
@@ -14,7 +16,7 @@ SOLSTICE (v0.7.2) is a unified spatial transcriptomics framework with **zero tun
 - **Calibrated spatially variable genes (SVGs):** Kurtosis-exact Satterthwaite tests, split-probe focal excursion scoring (rank-inverse-normal residuals plus an outlier-resistant leave-self-out binary-indicator Bennett score on the pole-free resolvent), and streaming all-tile Welch Whittle periodograms.
 - **Multi-sample & wide-FOV fidelity:** Per-sample SVG standardization, rank-transformation, trace-weighting, and absent-donor Whittle skipping (#8) plus full-tile two-pass Welch counting across all four overlapping quadrants (#9), contributed by [@birnayt](https://github.com/birnayt).
 - **Causal cell–cell communication (CCC):** Full-nuisance Harville REML on unprojected targets, FWL orthogonalization on instruments, 95% profile-REML CI variance maximization, Nyquist-hybrid SPDE–DEC / 2× FFT quadrature, and a matrix-free all-gene ACAT score test (19.91 GB peak RSS at 1M × 5k, down from 58.18 GB).
-- **Depth-invariant count model & exact row-order invariance (v0.7.2):** Raw integer counts use exact Poisson–Gamma Empirical-Bayes library sizes with matrix-free depth-scaled Poisson scores for domains and negative-binomial/Poisson Dunn–Smyth quantile residuals plus Newton-matched depth-conditioned LSO-Bennett for SVGs; canonical coordinate ordering, canonical Delaunay triangulation, and gene-indexed SVD sign canonicalization give row-order-invariant SVG and domain results across jittered, regular-grid, and distinct-cell inputs (reported by [@birnayt](https://github.com/birnayt)).
+- **Count model (Poisson/NB depth nulls) & row-order invariance (v0.7.2):** Raw integer counts use exact Poisson–Gamma Empirical-Bayes library sizes with matrix-free depth-scaled Poisson scores for domains and negative-binomial/Poisson Dunn–Smyth quantile residuals plus Newton-matched depth-conditioned LSO-Bennett for SVGs; canonical coordinate ordering, canonical Delaunay triangulation, and gene-indexed SVD sign canonicalization give row-order-invariant SVG and domain results across jittered, regular-grid, and distinct-cell inputs (reported by [@birnayt](https://github.com/birnayt)).
 
 ---
 
@@ -131,7 +133,7 @@ At larger scale (16,129 cells, 127×127, ℓ = 60, 5 replicates, 100 pairs), nom
 | **CPU CCC speed** (60,025 × 300, K=8, 2 vs 6 pairs) | 133.4 s (2 pairs, 5.55 GB) · 375.2 s (6 pairs, 5.65 GB) · 60.5 s marginal/pair |
 | **Sparse focal SVG (100×100, 266-cell 1% → 5% disc, 50 genes)** | Continuous / pre-normalized: **19/50** fused p < 0.05 (**11/50** q < 0.05), **12/50** with outlier=20; raw-count NB Dunn–Smyth + depth-LSO (v0.7.2): **20/50** focal p < 0.05, **7–10/50** fused p < 0.05, **0/150** nulls |
 | **Constant-depth Sparse & Gaussian SVG nulls (100×100, 200 genes each)** | Raw Poisson(0.003 / 0.01 / 0.05) under v0.7.2 count model: **11–14/200 (5.5–7%)** p < 0.05, **0 / 0 / 0** q < 0.05; Gaussian: **9/200 (4.5%)** p < 0.05, **0/200** q < 0.05 (med p = 0.790) |
-| **Depth-varying compositional nulls & row-order invariance (v0.7.2)** | DLPFC 151673 depth-preserving null: **1/4,000** (0.025%) top-4k & **4/21,842** (0.018%) full transcriptome at q < 0.05, **K = 1** (v0.7.1: 3,988/4,000, K = 4); 12×12 grid rising 75 → 3,000 UMI: **0/400** across 3/3 reps, **K = 1** (v0.7.1: 168/179/168, K = 3); 100-spot row-order shuffle: **0/72** flips, max Δp < 6×10⁻¹⁴ (v0.7.1: up to 0.64) |
+| **Poisson/NB depth-varying nulls & row-order invariance (v0.7.2)** | DLPFC 151673 depth-preserving null: **1/4,000** (0.025%) top-4k & **4/21,842** (0.018%) full transcriptome at q < 0.05, **K = 1** (v0.7.1: 3,988/4,000, K = 4); 12×12 grid rising 75 → 3,000 UMI: **0/400** across 3/3 reps, **K = 1** (v0.7.1: 168/179/168, K = 3); 100-spot row-order shuffle: **0/72** flips, max Δp < 6×10⁻¹⁴ (v0.7.1: up to 0.64) |
 | **Streaming all-tile Welch Whittle (250,000 cells, 121 tiles)** | Null p < 0.05: 4/50 (med p = 0.423); weak periodic amplitudes 0.08 / 0.04 / 0.02: p = 2.54×10⁻¹⁶³, 7.92×10⁻¹⁹, 0.73 |
 
 ---
