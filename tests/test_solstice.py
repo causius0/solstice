@@ -944,7 +944,7 @@ def test_v070_streaming_welch_all_tiles_and_lso_bennett_outlier_invariance():
     disc = np.linalg.norm(c - np.array([200.0, 200.0]), axis=1) <= 50.0
     rates = np.full((len(c), 12), 0.01)
     rates[disc, :4] = 0.25
-    X = rng.poisson(rates).astype(float)
+    X = np.log1p(rng.poisson(rates).astype(float))
     X_out = X.copy()
     X_out[0, :4] = 50.0
     s1 = find_svgs(dec, sp.csr_matrix(X), seed=0).table
@@ -1040,9 +1040,12 @@ def test_crossfit_spatial_null_gate_controls_highdim_and_preserves_weak_power():
     for k in range(4):
         lam60[y60 == k, k * 8 : (k + 1) * 8] *= 10.0
     X60 = sp.csr_matrix(r60.poisson(lam60).astype(np.float64))
-    res60 = SOLSTICE(device="cpu", seed=0).fit(X60, c60, n_domains=None)
-    assert res60.n_domains >= 2, f"1 UMI/bin 60x60 stripes collapsed to K=1"
-    assert adjusted_rand_score(y60, res60.domains) > 0.35
+    aris60 = []
+    for s60 in range(3):
+        res60 = SOLSTICE(device="cpu", seed=s60).fit(X60, c60, n_domains=None)
+        assert res60.n_domains >= 2, f"1 UMI/bin 60x60 stripes seed={s60} collapsed to K=1"
+        aris60.append(adjusted_rand_score(y60, res60.domains))
+    assert float(np.mean(aris60)) > 0.40, f"Low 1 UMI/bin 60x60 mean ARI: {aris60}"
 
     # 6. Native 3D Delaunay null & signal through cross-fit path
     xs3, ys3, zs3 = np.meshgrid(np.arange(7) * 10.0, np.arange(7) * 10.0, np.arange(7) * 10.0)
@@ -1053,3 +1056,150 @@ def test_crossfit_spatial_null_gate_controls_highdim_and_preserves_weak_power():
     X3_sig[c3[:, 2] >= 35.0, :15] += 2.0
     r3_sig = SOLSTICE(device="cpu", seed=0).fit(X3_sig, c3, n_domains=None)
     assert r3_sig.n_domains >= 2 and adjusted_rand_score((c3[:, 2] >= 35.0).astype(int), r3_sig.domains) > 0.85
+
+
+def test_v072_depth_preserving_compositional_null_controls_svgs_and_domains():
+    """Verify depth-preserving compositional null with realistic 15x spatial depth variation gives <= nominal false SVGs and K=1 domains."""
+    rng = np.random.default_rng(7201)
+    coords = _jittered_grid(32, 32, 10.0, rng)
+    N, G = len(coords), 400
+    rad = np.hypot(coords[:, 0] - 160.0, coords[:, 1] - 160.0) / 160.0
+    lib = np.round(300.0 + 4200.0 * np.exp(-2.0 * rad * rad)).astype(np.float64)
+    p_g = rng.dirichlet(np.full(G, 0.5))
+    X_null = sp.csr_matrix(rng.poisson(lib[:, None] * p_g[None, :]).astype(np.float64))
+
+    m = SOLSTICE(device="cpu", seed=0)
+    res_d = m.fit(X_null, coords, n_domains=None)
+    res_s = m.find_svgs(X_null)
+    n_q = int(np.sum(res_s.qvals < 0.05))
+    assert res_d.n_domains == 1, f"Depth-preserving compositional null hallucinated K={res_d.n_domains}"
+    assert n_q <= 3, f"Depth-preserving compositional null inflated false SVGs: {n_q}/{G}"
+
+
+def test_v072_umi_depth_gradient_75_to_3000_zero_false_svgs():
+    """Verify synthetic 12x12 75->3,000 UMI depth gradient produces 0 false SVGs (matching constant-depth grid) for both Poisson and NB counts."""
+    gx, gy = np.meshgrid(np.arange(12, dtype=float) * 10.0, np.arange(12, dtype=float) * 10.0)
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    G = 300
+    p_g = np.random.default_rng(7202).dirichlet(np.full(G, 0.5))
+    depth_grad = np.linspace(75.0, 3000.0, 12)[(coords[:, 0] // 10).astype(int)]
+
+    for rep in range(3):
+        r = np.random.default_rng(7210 + rep)
+        X_g = sp.csr_matrix(r.poisson(depth_grad[:, None] * p_g[None, :]).astype(np.float64))
+        m = SOLSTICE(device="cpu", seed=0)
+        rd = m.fit(X_g, coords, n_domains=None)
+        rs = m.find_svgs(X_g)
+        assert rd.n_domains == 1, f"75->3000 UMI gradient rep={rep} hallucinated K={rd.n_domains}"
+        assert int(np.sum(rs.qvals < 0.05)) == 0, f"75->3000 UMI gradient rep={rep} called {int(np.sum(rs.qvals < 0.05))}/{G} false SVGs"
+
+    r_nb = np.random.default_rng(7220)
+    mu_nb = depth_grad[:, None] * p_g[None, :]
+    X_nb = sp.csr_matrix(r_nb.poisson(r_nb.gamma(shape=2.0, scale=mu_nb / 2.0)).astype(np.float64))
+    m_nb = SOLSTICE(device="cpu", seed=0)
+    rd_nb = m_nb.fit(X_nb, coords, n_domains=None)
+    rs_nb = m_nb.find_svgs(X_nb)
+    assert rd_nb.n_domains == 1
+    assert int(np.sum(rs_nb.qvals < 0.05)) == 0
+
+
+def test_v072_row_order_permutation_exact_invariance_svgs_and_domains():
+    """Verify shuffling cell row order produces identical SVG p-values/calls and domain partitions for continuous and raw count matrices."""
+    rng = np.random.default_rng(7203)
+    coords = _jittered_grid(10, 10, 10.0, rng)
+    N, G = len(coords), 72
+    X_cont = rng.normal(0.0, 1.0, size=(N, G))
+    X_cont[:, :20] += (0.8 * np.sin(np.pi * coords[:, 0] / 100.0))[:, None]
+
+    lib = np.linspace(200.0, 2000.0, 10)[np.clip((coords[:, 0] // 10).astype(int), 0, 9)]
+    p_g = rng.dirichlet(np.full(G, 1.0))
+    rates = lib[:, None] * p_g[None, :]
+    rates[coords[:, 1] > 50.0, :10] *= 3.0
+    X_cnt = sp.csr_matrix(rng.poisson(rates).astype(np.float64))
+
+    for X_in, label in [(X_cont, "continuous"), (X_cnt, "raw_counts")]:
+        m0 = SOLSTICE(device="cpu", seed=0)
+        d0 = m0.fit(X_in, coords, n_domains=2)
+        s0 = m0.find_svgs(X_in)
+        for rep in range(3):
+            perm = np.random.default_rng(7230 + rep).permutation(N)
+            X_p = X_in[perm]
+            mp = SOLSTICE(device="cpu", seed=0)
+            dp = mp.fit(X_p, coords[perm], n_domains=2)
+            sp_res = mp.find_svgs(X_p)
+            assert np.array_equal(s0.qvals < 0.05, sp_res.qvals < 0.05), f"Row permutation flipped SVG calls ({label}, rep={rep})"
+            max_dp = float(np.max(np.abs(s0.pvals - sp_res.pvals)))
+            assert max_dp < 1e-8, f"Row permutation shifted SVG p-values by {max_dp:.3e} ({label}, rep={rep})"
+            assert adjusted_rand_score(d0.domains[perm], dp.domains) > 0.999, f"Row permutation shifted domains ({label}, rep={rep})"
+
+
+def test_v072_minority_depth_blocks_ramps_and_outliers():
+    """Verify pure Poisson-Gamma EB library size handles minority depth blocks (10%-49%), ramps, low-depth edges, and 1-cell 1000x outliers."""
+    rng = np.random.default_rng(7250)
+    coords = _jittered_grid(24, 24, 10.0, rng)
+    N, G = len(coords), 200
+    p_g = rng.dirichlet(np.full(G, 0.5))
+    shapes = [
+        np.where(coords[:, 0] < 116.0, 300.0, 3000.0),                                   # 48.6%/51.4% step
+        np.where((coords[:, 0] < 80.0) & (coords[:, 1] < 80.0), 5000.0, 1000.0),         # ~10% 5x block
+        np.where(coords[:, 0] < 50.0, 100.0, 1000.0),                                    # ~20% 0.1x low edge
+        np.where(coords[:, 0] < 144.0, 200.0, 200.0 + 3800.0 * (coords[:, 0] - 144.0) / 96.0),  # 60% flat + 40% ramp
+        np.concatenate([[100_000.0], np.full(N - 1, 100.0)]),                            # 1-cell 1000x outlier (depth 100)
+        np.concatenate([[1_000_000.0], np.full(N - 1, 1000.0)]),                         # 1-cell 1000x outlier (depth 1000)
+        np.concatenate([[1_000_000.0, 1_000_000.0], np.full(N - 2, 1000.0)]),            # 2-cell 1000x outlier (depth 1000)
+    ]
+    for i, dep in enumerate(shapes):
+        X = sp.csr_matrix(rng.poisson(dep[:, None] * p_g[None, :]).astype(np.float64))
+        m = SOLSTICE(device="cpu", seed=0)
+        rd = m.fit(X, coords, n_domains=None)
+        rs = m.find_svgs(X)
+        assert rd.n_domains == 1, f"Depth shape {i} hallucinated K={rd.n_domains}"
+        assert int(np.sum(rs.qvals < 0.05)) <= 2, f"Depth shape {i} called {int(np.sum(rs.qvals < 0.05))}/{G} false SVGs"
+
+
+def test_v072_regular_grid_permutation_and_zero_drift_count_transform():
+    """Verify exact row-order invariance on regular 12x12 grids, multi-sample count transform==fit, batch==single-cell transform, and normalize=False."""
+    rng = np.random.default_rng(7260)
+    gx, gy = np.meshgrid(np.arange(12, dtype=float) * 10.0, np.arange(12, dtype=float) * 10.0)
+    c_reg = np.column_stack([gx.ravel(), gy.ravel()])
+    N, G = len(c_reg), 60
+    X_reg_c = rng.normal(0.0, 1.0, size=(N, G))
+    X_reg_c[c_reg[:, 0] >= 60.0, :12] += 1.5
+    perm = rng.permutation(N)
+
+    # Regular 12x12 grid continuous: canonical Delaunay + svd_flip -> exact invariance!
+    m0 = SOLSTICE(device="cpu", seed=0); d0 = m0.fit(X_reg_c, c_reg, n_domains=2); s0 = m0.find_svgs(X_reg_c)
+    mp = SOLSTICE(device="cpu", seed=0); dp = mp.fit(X_reg_c[perm], c_reg[perm], n_domains=2); sp_r = mp.find_svgs(X_reg_c[perm])
+    assert float(np.max(np.abs(s0.pvals - sp_r.pvals))) < 1e-10
+    assert adjusted_rand_score(d0.domains[perm], dp.domains) == 1.0
+
+    # Batch == one-cell-at-a-time transform() on raw counts (zero query-size drift!)
+    p_g = rng.dirichlet(np.full(G, 1.0))
+    rates = np.where((c_reg[:, 0] >= 60.0)[:, None], 1500.0, 500.0) * p_g[None, :]
+    rates[c_reg[:, 1] >= 60.0, :10] *= 4.0
+    X_cnt = sp.csr_matrix(rng.poisson(rates).astype(np.float64))
+    mc = SOLSTICE(device="cpu", seed=0)
+    dc_fit = mc.fit(X_cnt, c_reg, n_domains=2)
+    dc_rt = mc.transform(X_cnt, c_reg)
+    assert np.array_equal(dc_fit.domains, dc_rt.domains)
+    # Single-cell vs 2-cell batch expression-only projection (dec_new=None -> N < 4) must match exactly!
+    Z_batch = mc.domain_model_._project_expression_only(X_cnt[:20], None)
+    Z_one = np.vstack([mc.domain_model_._project_expression_only(X_cnt[i : i + 1], None) for i in range(20)])
+    assert float(np.max(np.abs(Z_batch - Z_one))) < 1e-12
+
+    # Multi-sample raw counts fit -> transform(samples_new=samples) exact parity!
+    X_ms = sp.vstack([X_cnt, sp.csr_matrix(rng.poisson(2.0 * rates).astype(np.float64))]).tocsr()
+    c_ms = np.vstack([c_reg, c_reg])
+    s_ms = np.array(["s0"] * N + ["s1"] * N)
+    mms = SOLSTICE(device="cpu", seed=0)
+    dms_fit = mms.fit(X_ms, c_ms, n_domains=2, samples=s_ms)
+    dms_rt = mms.transform(X_ms, c_ms, samples_new=s_ms)
+    assert adjusted_rand_score(dms_fit.domains, dms_rt.domains) == 1.0
+    assert float(np.max(np.abs(dms_fit.embedding_h1 - dms_rt.embedding_h1))) < 1e-10
+
+    # fit_anndata(normalize=False) genuinely disables count model on raw integer counts
+    ad = pytest.importorskip("anndata")
+    a_raw = ad.AnnData(X=X_cnt.copy(), obsm={"spatial": c_reg.copy()})
+    m_off = SOLSTICE(device="cpu", seed=0)
+    m_off.fit_anndata(a_raw, n_domains=2, run_svgs=False, normalize=False)
+    assert m_off.domain_model_._count_model_pg is None

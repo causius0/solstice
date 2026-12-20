@@ -4,6 +4,58 @@ Mathematical canonicalization primitives for SOLSTICE v0.7.0 (native 2D & 3D, ze
 from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
+import scipy.sparse as sp
+
+
+def canonical_cell_order(
+    coords: np.ndarray,
+    samples: np.ndarray | None = None,
+    tie_key: np.ndarray | None = None,
+) -> np.ndarray:
+    """Deterministic row-permutation-invariant ordering of spatial cells by (sample, coordinates, tie_key)."""
+    c = np.asarray(coords, dtype=np.float64)
+    if c.shape[0] <= 1:
+        return np.arange(c.shape[0], dtype=np.int64)
+    keys: list[np.ndarray] = []
+    if tie_key is not None:
+        keys.append(np.asarray(tie_key, dtype=np.float64))
+    for d in range(c.shape[1] - 1, -1, -1):
+        keys.append(c[:, d])
+    if samples is not None:
+        keys.append(np.asarray(samples))
+    return np.lexsort(tuple(keys)).astype(np.int64)
+
+
+def is_raw_integer_counts(X: np.ndarray | sp.spmatrix) -> bool:
+    """Detect non-negative integer raw counts across all entries (no prefix bias, no max > 30 assay failure)."""
+    vals = X.data if sp.issparse(X) else np.asarray(X).ravel()
+    if len(vals) == 0:
+        return False
+    min_val = float(np.min(vals))
+    if min_val < 0.0:
+        return False
+    max_val = float(np.max(vals))
+    if max_val < 2.0:
+        return False
+    if np.issubdtype(vals.dtype, np.integer):
+        return True
+    return bool(np.all(np.abs(vals - np.rint(vals)) <= 1e-6))
+
+
+def eb_library_size(lib: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Exact zero-constant Poisson-Gamma Empirical-Bayes posterior mean library size.
+    Under L_i | L_i* ~ Poisson(L_i*), excess variance tau^2 = max(0, Var(L) - E[L]) gives
+    exact Bayes shrinkage weight w_L = tau^2 / Var(L). Returns (lib_eb, w_L, L_bar).
+    """
+    L = np.maximum(np.asarray(lib, dtype=np.float64), 0.0)
+    L_bar = float(np.mean(L))
+    if L_bar <= 1e-12:
+        return np.ones_like(L), 0.0, 1.0
+    v_L = float(np.var(L))
+    w_L = max(0.0, v_L - L_bar) / max(v_L, 1e-12)
+    return w_L * L + (1.0 - w_L) * L_bar, float(w_L), L_bar
+
+
 from scipy.stats import chi2, norm
 
 try:
@@ -25,7 +77,8 @@ def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int = 100_000, s
     tree = cKDTree(c)
     if N > sample_for_h0:
         rng = np.random.default_rng(seed)
-        sub = c[rng.choice(N, sample_for_h0, replace=False)]
+        ord_c = canonical_cell_order(c)
+        sub = c[ord_c[rng.choice(N, sample_for_h0, replace=False)]]
         d1, _ = tree.query(sub, k=2, workers=-1)
     else:
         d1, _ = tree.query(c, k=2, workers=-1)
@@ -39,12 +92,16 @@ def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int = 100_000, s
     return h0, L_omega, lams
 
 
-def fit_kme_rff_lift(Z: np.ndarray, seed: int = 0) -> dict:
+def fit_kme_rff_lift(Z: np.ndarray, seed: int = 0, order: np.ndarray | None = None) -> dict:
     """Characteristic Kernel Mean Embedding (Orthogonal Random Features) with median-distance bandwidth."""
     rng = np.random.default_rng(seed)
     N, r = Z.shape
     sub_n = min(N, 1024)
-    idx = rng.choice(N, size=sub_n, replace=False) if N > sub_n else np.arange(N)
+    if N > sub_n:
+        pick = rng.choice(N, size=sub_n, replace=False)
+        idx = order[pick] if order is not None else pick
+    else:
+        idx = order if order is not None else np.arange(N)
     Zs = Z[idx]
     d2 = np.sum((Zs[:, None, :] - Zs[None, :, :]) ** 2, axis=2)
     triu = d2[np.triu_indices(sub_n, k=1)]

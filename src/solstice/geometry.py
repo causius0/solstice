@@ -25,7 +25,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from scipy.fft import fftfreq, rfftfreq, rfftn
 from scipy.spatial import Delaunay, cKDTree
-from .canonical import canonical_spatial_scales
+from .canonical import canonical_cell_order, canonical_spatial_scales
 
 try:
     import torch
@@ -48,17 +48,19 @@ def resolve_device(device: str = "auto") -> str:
 def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     """Exact 2D Gabriel-pruned Delaunay complex with non-negative finite-volume weights."""
     N = coords2d.shape[0]
+    ord_c = canonical_cell_order(coords2d)
+    c_ord = coords2d[ord_c]
     try:
-        tri = Delaunay(coords2d)
+        tri = Delaunay(c_ord)
     except Exception as exc:
         rng_j = np.random.default_rng(0)
-        coords_j = coords2d + rng_j.normal(0.0, max(h0 * 1e-5, 1e-8), size=coords2d.shape)
+        coords_j = c_ord + rng_j.normal(0.0, max(h0 * 1e-5, 1e-8), size=c_ord.shape)
         try:
             tri = Delaunay(coords_j)
         except Exception:
             raise ValueError(f"2D spatial coordinates could not be triangulated: {exc}") from exc
 
-    simplices = tri.simplices
+    simplices = ord_c[tri.simplices]
     p0, p1, p2 = coords2d[simplices[:, 0]], coords2d[simplices[:, 1]], coords2d[simplices[:, 2]]
     e01, e12, e20 = simplices[:, [0, 1]], simplices[:, [1, 2]], simplices[:, [2, 0]]
     all_e = np.sort(np.vstack([e01, e12, e20]), axis=1)
@@ -215,17 +217,19 @@ def _serial_section_dec_3d(coords3d: np.ndarray, uniq_z: np.ndarray, z_inv: np.n
 def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
     """Native 3D Gabriel-pruned Delaunay tetrahedral complex with exact 3D FEM stiffness & volumes."""
     N = coords3d.shape[0]
+    ord_c = canonical_cell_order(coords3d)
+    c_ord = coords3d[ord_c]
     try:
-        tri = Delaunay(coords3d)
+        tri = Delaunay(c_ord)
     except Exception as exc:
         rng_j = np.random.default_rng(0)
-        coords_j = coords3d + rng_j.normal(0.0, max(h0 * 1e-5, 1e-8), size=coords3d.shape)
+        coords_j = c_ord + rng_j.normal(0.0, max(h0 * 1e-5, 1e-8), size=c_ord.shape)
         try:
             tri = Delaunay(coords_j)
         except Exception:
             raise ValueError(f"3D spatial coordinates could not be tetrahedralized: {exc}") from exc
 
-    simplices = tri.simplices
+    simplices = ord_c[tri.simplices]
     pairs = [(0, 1, 2, 3), (0, 2, 1, 3), (0, 3, 1, 2), (1, 2, 0, 3), (1, 3, 0, 2), (2, 3, 0, 1)]
     all_e = np.sort(np.vstack([simplices[:, [a, b]] for a, b, _, _ in pairs]), axis=1)
     pack = all_e[:, 0].astype(np.int64) * N + all_e[:, 1].astype(np.int64)

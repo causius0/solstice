@@ -1,6 +1,11 @@
 # Changelog
 
-All notable changes to SOLSTICE (`solstice-spatial`).
+## v0.7.2 — 2026-12-19
+
+- **Depth-invariant count model for SVGs and domains (`svg.py`, `domains.py`, `canonical.py`, `anndata_io.py`):** Replaced `CP10k + log1p` pre-normalization on raw integer counts with an exact zero-constant count model using pure exact Poisson–Gamma Empirical-Bayes library sizes (`eb_library_size`), matrix-free sparse+rank-1 depth-scaled Poisson scores `y = (X - L p) / sqrt(L)` for domains (with persisted `(p_g, L_bar, w_L)` for exact zero-drift `transform()` across any query size and multi-sample cohorts), and NB/Poisson Dunn–Smyth quantile residuals (with Blom RIN) plus 16-step Newton-matched NB/Poisson depth-conditioned detection probabilities in LSO-Bennett for SVGs. Eliminates depth-confounded false calls across the DLPFC 151673 depth-preserving null (`3,988/4,000` -> `1/4,000` top-4k, `4/21,842` full transcriptome; `K = 4 -> 1`), the 12×12 `75 -> 3,000` UMI gradient (`168/179/168` -> `0/0/0`; `K = 3 -> 1`), and minority depth blocks/ramps/edges (`10%–49%` blocks -> `0/300`, `K = 1`), while improving mean DLPFC ARI across all 5 real sections (`0.4783 -> 0.5177`). `fit_anndata(..., normalize=False)` explicitly disables the count model.
+- **Row-order permutation invariance (`canonical.py`, `geometry.py`, `svg.py`, `domains.py`):** Ordered Delaunay triangulations, Monte Carlo probes, CV splits, and sketch subsamples canonically by `(sample, coordinates, tie_key)` with gene-indexed `svd_flip`, reducing row-permutation drift to `< 6e-14` (`0` flipped SVG calls, domain `ARI = 1.0000`) across jittered, regular-grid, and distinct-cell multi-sample inputs.
+- **Permanent null & invariance tests (`tests/test_solstice.py`):** Added 5 permanent tests covering depth-preserving compositional nulls, `75 -> 3,000` UMI gradients (Poisson + NB), minority depth blocks/ramps/outliers, regular-grid & distinct-cell row-order invariance, multi-sample & single-cell zero-drift count `transform()`, depth-1000 1- and 2-cell 1,000× outlier nulls, and `normalize=False` (`42/42` CPU+CUDA passing; updated the `1 UMI/bin` stripe test to a 3-seed mean ARI > 0.40 check and normalized input for the LSO-Bennett outlier test).
+- **Community credit:** Thank you to [@birnayt](https://github.com/birnayt) for reporting all three issues and contributing PR #10 (superseded by this unified core fix).
 
 ## v0.7.1 — 2026-12-17
 

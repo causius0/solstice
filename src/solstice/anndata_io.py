@@ -6,27 +6,13 @@ import warnings
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+from .canonical import is_raw_integer_counts
 from .geometry import SpatialComplex
 from .domains import DomainModel, DomainResult
 from .svg import find_svgs, SVGResult
 from .ccc import find_signaling, CCCResult
 
-
-def _is_raw_integer_counts(X: np.ndarray | sp.spmatrix) -> bool:
-    """Detect non-negative integer raw counts across all entries (no prefix bias, no max > 30 assay failure)."""
-    vals = X.data if sp.issparse(X) else np.asarray(X).ravel()
-    if len(vals) == 0:
-        return False
-    min_val = float(np.min(vals))
-    if min_val < 0.0:
-        return False
-    max_val = float(np.max(vals))
-    if max_val < 2.0:
-        # Exclude 0/1 binary masks and all-zero matrices; log1p(k>=1) is fractional while raw counts have max >= 2
-        return False
-    if np.issubdtype(vals.dtype, np.integer):
-        return True
-    return bool(np.all(np.abs(vals - np.rint(vals)) <= 1e-6))
+_is_raw_integer_counts = is_raw_integer_counts
 
 
 def _normalize_cp10k_log1p(X: np.ndarray | sp.spmatrix) -> np.ndarray | sp.spmatrix:
@@ -56,6 +42,7 @@ class SOLSTICE:
         self.domain_result_: DomainResult | None = None
         self.gene_names_: np.ndarray | None = None
         self._anndata_normalized_: bool = False
+        self._anndata_count_model_: bool = False
 
     def fit(
         self,
@@ -164,21 +151,30 @@ class SOLSTICE:
                 raise KeyError(f"adata.obs[{sample_key!r}] not found.")
             samples = np.asarray(adata.obs[sample_key])
 
-        X = adata.X
+        X_in = adata.X
+        is_raw = _is_raw_integer_counts(X_in)
         norm_opt = normalize if normalize is not None else auto_normalize
         if norm_opt is True:
             do_norm = True
         elif norm_opt is False:
             do_norm = False
         else:
-            do_norm = _is_raw_integer_counts(X)
+            do_norm = is_raw
         self._anndata_normalized_ = bool(do_norm)
+        # On raw integer counts with normalization enabled, use the exact depth-invariant count model
+        # directly for domains and SVGs (zero CP10k+log1p depth confounding) and CP10k+log1p for CCC.
+        use_count_model = bool(do_norm and is_raw)
+        self._anndata_count_model_ = use_count_model
 
-        if do_norm:
-            X = _normalize_cp10k_log1p(X)
+        X_dom_svg = X_in if (use_count_model or not do_norm) else _normalize_cp10k_log1p(X_in)
+        X_ccc = None if (lr_pairs is None or len(lr_pairs) == 0) else (_normalize_cp10k_log1p(X_in) if do_norm else X_in)
 
         gene_names = np.asarray(adata.var_names)
-        dom_res = self.fit(X, coords, n_domains=n_domains, gene_names=gene_names, samples=samples)
+        self.complex_ = SpatialComplex(coords, device=self.device, operator=self.operator, samples=samples, seed=self.seed)
+        self.domain_model_ = DomainModel(seed=self.seed)
+        dom_res = self.domain_model_.fit(self.complex_, X_dom_svg, n_domains=n_domains, _allow_count_model=do_norm)
+        self.domain_result_ = dom_res
+        self.gene_names_ = np.asarray(gene_names)
         adata.obs["solstice_domain"] = pd.Categorical(dom_res.domains.astype(str))
         adata.obs["solstice_niche_score"] = dom_res.niche_score.astype(np.float32)
         adata.obsm["X_solstice"] = dom_res.embedding_bv.astype(np.float32)
@@ -194,14 +190,18 @@ class SOLSTICE:
         }
 
         if run_svgs:
-            svg_res = self.find_svgs(X, gene_names=gene_names, batch_genes=batch_genes)
+            svg_res = find_svgs(
+                self.complex_, X_dom_svg, gene_names=gene_names,
+                edge_integrity=dom_res.edge_integrity, batch_genes=batch_genes,
+                seed=self.seed, _allow_count_model=do_norm,
+            )
             adata.var["solstice_svg_pval"] = svg_res.pvals
             adata.var["solstice_svg_qval"] = svg_res.qvals
             adata.var["solstice_svg_category"] = svg_res.categories
 
         if lr_pairs is not None and len(lr_pairs) > 0:
             ccc = self.find_signaling(
-                X, lr_pairs,
+                X_ccc, lr_pairs,
                 gene_names=gene_names,
                 prior_free=prior_free,
                 include_nonlinear=include_nonlinear,
@@ -257,7 +257,7 @@ class SOLSTICE:
                 X = np.zeros((N_new, G_fit), dtype=np.float64)
                 X[:, present_idx] = np.asarray(X_src[:, src_idx], dtype=np.float64)
 
-        if self._anndata_normalized_:
+        if self._anndata_normalized_ and not self._anndata_count_model_:
             X = _normalize_cp10k_log1p(X)
 
         coords = np.asarray(adata_new.obsm[spatial_key], dtype=np.float64)

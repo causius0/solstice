@@ -20,8 +20,18 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
+from scipy.special import betainc, gammaincc, ndtri
 from scipy.stats import gamma, norm, rankdata
-from .canonical import acat_combine, bh_fdr, satterthwaite_chi2_pvalue, gkf_exact_metric_pvalue, gcv_ridge_residual
+from .canonical import (
+    acat_combine,
+    bh_fdr,
+    canonical_cell_order,
+    eb_library_size,
+    gcv_ridge_residual,
+    gkf_exact_metric_pvalue,
+    is_raw_integer_counts,
+    satterthwaite_chi2_pvalue,
+)
 from .geometry import SpatialComplex, NyquistGrid
 
 
@@ -98,6 +108,7 @@ def find_svgs(
     n_probes: int = 96,
     batch_genes: int | None = None,
     seed: int = 0,
+    _allow_count_model: bool = True,
 ) -> SVGResult:
     """Discover calibrated SVGs in native 2D, 3D, or multi-sample tissues across broad, focal, and periodic patterns."""
     N, G = X.shape
@@ -116,9 +127,15 @@ def find_svgs(
     ndim = dec.ndim
     lams = dec.lams[: min(4, len(dec.lams))]
     n_half = max(12, n_probes // 2)
+    row_tie = np.asarray(X.sum(axis=1), dtype=np.float64).ravel()
+    cell_order = canonical_cell_order(dec.coords, dec.sample_codes, tie_key=row_tie)
     rng = np.random.default_rng(seed + 303)
-    Z_p1 = rng.normal(0.0, 1.0, size=(N, n_half))
-    Z_p2 = rng.normal(0.0, 1.0, size=(N, n_half))
+    Z_p1_ord = rng.normal(0.0, 1.0, size=(N, n_half))
+    Z_p2_ord = rng.normal(0.0, 1.0, size=(N, n_half))
+    Z_p1 = np.empty_like(Z_p1_ord)
+    Z_p2 = np.empty_like(Z_p2_ord)
+    Z_p1[cell_order] = Z_p1_ord
+    Z_p2[cell_order] = Z_p2_ord
     if dec.n_samples > 1:
         Z_p1 = _center_by_sample(Z_p1, dec)
         Z_p2 = _center_by_sample(Z_p2, dec)
@@ -297,69 +314,188 @@ def find_svgs(
 
     is_sp = sp.issparse(X)
     X_csc = X.tocsc() if is_sp else None
+    use_count_model = bool(_allow_count_model and state_basis is None and is_raw_integer_counts(X))
+    lib_raw = None
+    w_L_per_s = None
+    if use_count_model:
+        lib_raw = np.maximum(row_tie, 0.0)
+        w_L_per_s = [eb_library_size(lib_raw[ix])[1] for ix in dec.sample_indices]
     use_lso_ben = (state_basis is None)
-    use_sparse_rin = bool(is_sp and state_basis is None and dec.n_samples <= 1)
+    use_sparse_rin = bool(is_sp and state_basis is None and dec.n_samples <= 1 and not use_count_model)
 
     for g0 in range(0, G, batch_genes):
         g1 = min(G, g0 + batch_genes)
         Xb = X_csc[:, g0:g1].toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
         gb = g1 - g0
-        if state_basis is not None:
-            Rb, _ = gcv_ridge_residual(state_basis, Xb, device=dec.device)
-        else:
-            Rb = _center_by_sample(Xb, dec)
-        if dec.n_samples <= 1:
-            sd = np.std(Rb, axis=0, keepdims=True)
-            valid_col = (sd.ravel() > 1e-8) & np.all(np.isfinite(Rb), axis=0)
-            Rb = np.where(valid_col[None, :], Rb / np.maximum(sd, 1e-8), 0.0)
-            kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
-            ok_by_s = kappa4_by_s = None
-
-            R_int = np.zeros_like(Rb)
-            for j in range(gb):
-                if not valid_col[j]:
-                    continue
-                if use_sparse_rin and X_csc is not None:
-                    R_int[:, j] = _sparse_rin_col(X_csc[:, g0 + j], N)
-                else:
-                    rk = rankdata(Rb[:, j])
-                    ri = norm.ppf((rk - 0.375) / (N + 0.25))
-                    R_int[:, j] = (ri - float(np.mean(ri))) / max(float(np.std(ri)), 1.0)
-        else:
-            fin_col = np.all(np.isfinite(Rb), axis=0)
-            R_int = np.zeros_like(Rb)
-            ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64)
-            kappa4_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64)
+        Q0_depth = None
+        if use_count_model and lib_raw is not None and w_L_per_s is not None:
+            # Exact zero-constant Poisson/NB Dunn-Smyth quantile residuals & depth-conditioned detection probabilities
+            # Seeded per (seed, global_gene_idx) in canonical coordinate order -> 100% invariant to row order & batch_genes!
+            Z_ds = np.zeros((N, gb), dtype=np.float64)
+            R_int_ds = np.zeros((N, gb), dtype=np.float64)
+            Q0_depth = np.zeros((N, gb), dtype=np.float64)
+            fin_col = np.all(np.isfinite(Xb), axis=0)
+            ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
+            kappa4_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
+            valid_col = np.zeros(gb, dtype=bool)
             for s_i, idx_s in enumerate(dec.sample_indices):
-                Rs = Rb[idx_s] - Rb[idx_s].mean(axis=0, keepdims=True)
-                sd_s = np.std(Rs, axis=0, keepdims=True)
-                ok_s = fin_col & (sd_s.ravel() > 1e-8)
-                ok_by_s[s_i] = ok_s.astype(np.float64)
-                Rs_n = np.where(ok_s[None, :], Rs / np.maximum(sd_s, 1e-8), 0.0)
-                Rb[idx_s] = Rs_n
-                kappa4_by_s[s_i] = np.where(ok_s, np.maximum(0.0, np.mean(Rs_n ** 4, axis=0) - 3.0), 0.0)
-                if np.any(ok_s):
-                    ns = len(idx_s)
-                    rk_mat = rankdata(Rs_n[:, ok_s], axis=0)
-                    ri_mat = norm.ppf((rk_mat - 0.375) / (ns + 0.25))
-                    ri_mat -= np.mean(ri_mat, axis=0, keepdims=True)
-                    ri_mat /= np.maximum(np.std(ri_mat, axis=0, keepdims=True), 1.0)
-                    R_int[np.ix_(idx_s, np.where(ok_s)[0])] = ri_mat
-            valid_col = np.any(ok_by_s > 0.0, axis=0)
-            kappa4 = None
+                ns = len(idx_s)
+                if ns < 2:
+                    continue
+                ord_s = canonical_cell_order(dec.coords[idx_s], tie_key=lib_raw[idx_s])
+                lib_s = lib_raw[idx_s]
+                w_L_s = float(w_L_per_s[s_i])
+                Xs = Xb[idx_s]
+                for j in range(gb):
+                    if not fin_col[j]:
+                        continue
+                    xj = Xs[:, j]
+                    x_sum = float(np.sum(xj))
+                    if x_sum <= 0.0 or float(np.std(xj)) <= 1e-8:
+                        continue
+                    # Exact leave-gene-out EB library size (independent of xj under Poisson null & immune to single-gene outliers)
+                    l_loo = np.maximum(lib_s - xj, 0.0)
+                    lb_loo = float(np.mean(l_loo))
+                    if lb_loo > 1e-12:
+                        l_eff = w_L_s * l_loo + (1.0 - w_L_s) * lb_loo
+                    else:
+                        l_eff = np.ones(ns, dtype=np.float64)
+                    muj = l_eff * (x_sum / max(float(np.sum(l_eff)), 1e-12))
+                    diff = xj - muj
+                    aj = max(0.0, float(np.sum(diff * diff - muj)) / max(float(np.sum(muj * muj)), 1e-12))
+                    if aj <= 1e-8:
+                        f_hi = gammaincc(xj + 1.0, muj)
+                        f_lo = np.where(xj > 0.0, gammaincc(np.maximum(xj, 1.0), muj), 0.0)
+                    else:
+                        r_nb = 1.0 / aj
+                        prob_nb = r_nb / (r_nb + muj)
+                        f_hi = betainc(r_nb, xj + 1.0, prob_nb)
+                        f_lo = np.where(xj > 0.0, betainc(r_nb, np.maximum(xj, 1.0), prob_nb), 0.0)
+                    # Exact depth-conditioned NB/Poisson detection probability matched to observed mean(xj > 0)
+                    # via 1D monotone Newton solve (Poisson: 1 - exp(-c L); NB: 1 - (1 + alpha c L)^(-1/alpha)).
+                    p_obs = float(np.mean(xj > 0.0))
+                    if p_obs <= 0.0:
+                        q0_j = np.zeros(ns, dtype=np.float64)
+                    elif p_obs >= 1.0 - 1e-12:
+                        q0_j = np.ones(ns, dtype=np.float64)
+                    else:
+                        l_mean = max(float(np.mean(l_eff)), 1e-12)
+                        if aj <= 1e-8:
+                            c_rate = -np.log(max(1.0 - p_obs, 1e-12)) / l_mean
+                            for _ in range(16):
+                                e_cl = np.exp(-np.clip(c_rate * l_eff, 0.0, 700.0))
+                                f_val = float(np.mean(1.0 - e_cl)) - p_obs
+                                if abs(f_val) <= 1e-12:
+                                    break
+                                df_val = float(np.mean(l_eff * e_cl))
+                                if df_val <= 1e-18:
+                                    break
+                                c_rate = max(1e-18, c_rate - f_val / df_val)
+                            q0_j = -np.expm1(-np.clip(c_rate * l_eff, 0.0, 700.0))
+                        else:
+                            r_nb = 1.0 / aj
+                            log_q = -np.log(max(1.0 - p_obs, 1e-12))
+                            c_rate = max(1e-18, float(np.expm1(min(700.0, aj * log_q))) / (aj * l_mean))
+                            for _ in range(16):
+                                log_b = np.log1p(np.maximum(aj * c_rate * l_eff, 0.0))
+                                e_nb = np.exp(-np.minimum(r_nb * log_b, 700.0))
+                                f_val = float(np.mean(1.0 - e_nb)) - p_obs
+                                if abs(f_val) <= 1e-12:
+                                    break
+                                df_val = float(np.mean(l_eff * np.exp(-np.minimum((r_nb + 1.0) * log_b, 700.0))))
+                                if df_val <= 1e-18:
+                                    break
+                                c_rate = max(1e-18, c_rate - f_val / df_val)
+                            log_b = np.log1p(np.maximum(aj * c_rate * l_eff, 0.0))
+                            q0_j = -np.expm1(-np.minimum(r_nb * log_b, 700.0))
+                    rng_g = np.random.default_rng(seed + 777 + (g0 + j) * 1009 + s_i * 1000003)
+                    u_ord = rng_g.uniform(0.0, 1.0, size=ns)
+                    u_cell = np.empty(ns, dtype=np.float64)
+                    u_cell[ord_s] = u_ord
+                    u_j = np.clip(f_lo + u_cell * np.maximum(f_hi - f_lo, 0.0), 1e-12, 1.0 - 1e-12)
+                    zj = ndtri(u_j)
+                    zj -= float(np.mean(zj))
+                    sd_z = float(np.std(zj))
+                    if sd_z > 1e-8:
+                        zj /= sd_z
+                        Z_ds[idx_s, j] = zj
+                        rk_z = rankdata(zj)
+                        ri_z = norm.ppf((rk_z - 0.375) / (ns + 0.25))
+                        R_int_ds[idx_s, j] = (ri_z - float(np.mean(ri_z))) / max(float(np.std(ri_z)), 1.0)
+                        Q0_depth[idx_s, j] = np.clip(q0_j, 0.0, 1.0)
+                        valid_col[j] = True
+                        if ok_by_s is not None and kappa4_by_s is not None:
+                            ok_by_s[s_i, j] = 1.0
+                            kappa4_by_s[s_i, j] = max(0.0, float(np.mean(zj ** 4)) - 3.0)
+            Rb = Z_ds
+            R_int = R_int_ds
+            kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0) if dec.n_samples <= 1 else None
+        else:
+            if state_basis is not None:
+                Rb, _ = gcv_ridge_residual(state_basis, Xb, device=dec.device)
+            else:
+                Rb = _center_by_sample(Xb, dec)
+            if dec.n_samples <= 1:
+                sd = np.std(Rb, axis=0, keepdims=True)
+                valid_col = (sd.ravel() > 1e-8) & np.all(np.isfinite(Rb), axis=0)
+                Rb = np.where(valid_col[None, :], Rb / np.maximum(sd, 1e-8), 0.0)
+                kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
+                ok_by_s = kappa4_by_s = None
+
+                R_int = np.zeros_like(Rb)
+                for j in range(gb):
+                    if not valid_col[j]:
+                        continue
+                    if use_sparse_rin and X_csc is not None:
+                        R_int[:, j] = _sparse_rin_col(X_csc[:, g0 + j], N)
+                    else:
+                        rk = rankdata(Rb[:, j])
+                        ri = norm.ppf((rk - 0.375) / (N + 0.25))
+                        R_int[:, j] = (ri - float(np.mean(ri))) / max(float(np.std(ri)), 1.0)
+            else:
+                fin_col = np.all(np.isfinite(Rb), axis=0)
+                R_int = np.zeros_like(Rb)
+                ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64)
+                kappa4_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64)
+                for s_i, idx_s in enumerate(dec.sample_indices):
+                    Rs = Rb[idx_s] - Rb[idx_s].mean(axis=0, keepdims=True)
+                    sd_s = np.std(Rs, axis=0, keepdims=True)
+                    ok_s = fin_col & (sd_s.ravel() > 1e-8)
+                    ok_by_s[s_i] = ok_s.astype(np.float64)
+                    Rs_n = np.where(ok_s[None, :], Rs / np.maximum(sd_s, 1e-8), 0.0)
+                    Rb[idx_s] = Rs_n
+                    kappa4_by_s[s_i] = np.where(ok_s, np.maximum(0.0, np.mean(Rs_n ** 4, axis=0) - 3.0), 0.0)
+                    if np.any(ok_s):
+                        ns = len(idx_s)
+                        rk_mat = rankdata(Rs_n[:, ok_s], axis=0)
+                        ri_mat = norm.ppf((rk_mat - 0.375) / (ns + 0.25))
+                        ri_mat -= np.mean(ri_mat, axis=0, keepdims=True)
+                        ri_mat /= np.maximum(np.std(ri_mat, axis=0, keepdims=True), 1.0)
+                        R_int[np.ix_(idx_s, np.where(ok_s)[0])] = ri_mat
+                valid_col = np.any(ok_by_s > 0.0, axis=0)
+                kappa4 = None
 
         if use_lso_ben:
             Ib = (Xb > 0.0).astype(np.float64)
-            if dec.n_samples <= 1:
-                phat = np.mean(Ib, axis=0, keepdims=True)
+            if Q0_depth is not None:
+                Db = Ib - Q0_depth
+                V0_lso = Q0_depth * (1.0 - Q0_depth)
+                phat = None
+                del Xb
+                GI_curr = dec.solve_resolvent(Db, float(lams[0]))
+                GV_curr = dec.solve_resolvent(V0_lso, float(lams[0]))
             else:
-                phat = np.empty_like(Ib)
-                for idx_s in dec.sample_indices:
-                    phat[idx_s] = np.mean(Ib[idx_s], axis=0, keepdims=True)
-            del Xb
-            GI_curr = dec.solve_resolvent(Ib, float(lams[0]))
+                Db = V0_lso = GV_curr = None
+                if dec.n_samples <= 1:
+                    phat = np.mean(Ib, axis=0, keepdims=True)
+                else:
+                    phat = np.empty_like(Ib)
+                    for idx_s in dec.sample_indices:
+                        phat[idx_s] = np.mean(Ib[idx_s], axis=0, keepdims=True)
+                del Xb
+                GI_curr = dec.solve_resolvent(Ib, float(lams[0]))
         else:
-            Ib = phat = GI_curr = None
+            Ib = Db = V0_lso = phat = GI_curr = GV_curr = None
             del Xb
 
         # Stream scales to avoid holding all len(lams) dense batch copies simultaneously
@@ -408,14 +544,23 @@ def find_svgs(
                 pk_rin = np.ones(gb, dtype=np.float64)
 
             # 2) LSO binary-indicator Bennett bound on pole-free R_lam^2 (outlier-invariant sparse hotspots)
-            if use_lso_ben and Ib is not None and phat is not None and GI_curr is not None:
+            if use_lso_ben and Ib is not None and GI_curr is not None and (phat is not None or Db is not None):
                 GI2 = dec.solve_resolvent(GI_curr, lam)
-                if m_i + 1 < len(lams):
-                    GI_curr = dec.solve_resolvent(Ib, float(lams[m_i + 1]))
                 wii = meta["wii"][:, None]
-                c_lso = (GI2 - wii * Ib) / meta["one_m_w"][:, None]
-                t_ex = np.maximum(c_lso - phat, 0.0)
-                v_i = phat * (1.0 - phat) * meta["sig_lso2"][:, None]
+                if Db is not None and V0_lso is not None and GV_curr is not None:
+                    GV2 = dec.solve_resolvent(GV_curr, lam)
+                    if m_i + 1 < len(lams):
+                        lam_n = float(lams[m_i + 1])
+                        GI_curr = dec.solve_resolvent(Db, lam_n)
+                        GV_curr = dec.solve_resolvent(V0_lso, lam_n)
+                    t_ex = np.maximum((GI2 - wii * Db) / meta["one_m_w"][:, None], 0.0)
+                    v_i = np.maximum(GV2, 0.0) * meta["sig_lso2"][:, None]
+                else:
+                    if m_i + 1 < len(lams):
+                        GI_curr = dec.solve_resolvent(Ib, float(lams[m_i + 1]))
+                    c_lso = (GI2 - wii * Ib) / meta["one_m_w"][:, None]
+                    t_ex = np.maximum(c_lso - phat, 0.0)
+                    v_i = phat * (1.0 - phat) * meta["sig_lso2"][:, None]
                 b_i = meta["b_i"][:, None]
                 ok = (v_i > 1e-18) & has_nbr
                 v_safe = np.where(ok, v_i, 1.0)
