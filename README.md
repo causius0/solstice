@@ -4,7 +4,7 @@
 
 **Spatial Operator Learning for Signaling, Tissue Interfaces & Cellular Ecosystems**
 
-> **Known issues (0.7.2):** Results depend on gene order (shuffling gene order changes SVG p-values by up to 0.79, flips 10 to 25 of 500 calls at q < 0.05, and shifts domains). Minority-expressed genes are falsely called where depth varies (148 to 200 of 200 on a 30%-expressed null under a 5x block or 10x gradient; 0 to 3 in 0.7.1). Fix in progress for 0.7.3.
+> **Known issues (0.7.2):** Results depend on gene order (shuffling gene order changes SVG p-values by up to 0.79, flips 10 to 25 of 500 calls at q < 0.05, and shifts domains; independent check on DLPFC 151508: up to 0.8001, 25 of 500 flips, domain ARI 0.8084, plus 20 to 27 of 500 flips across 5 seeds). Minority-expressed genes are falsely called where depth varies (148 to 200 of 200 on a 30%-expressed null under a 5x block or 10x gradient; 0 to 3 in 0.7.1; independent 10%, 30%, and 60%-on grid: 160 to 200 of 200 vs. 0 to 1 in 0.7.1). Pure-noise tissue beside structured tissue splits into several domains (depth-balanced S4: K = 8, dominant cluster 18.9% vs. K = 3, 95.1% kept in one cluster in 0.7.1; 0 of 180 null SVGs; pure noise alone returns K = 1, including at 55k cells). Cell-cell communication recovers 0 of 34 canonical ligand-receptor pairs at q < 0.05 on 3 in-tissue Kuppe heart-infarct slides (AUROC 0.449 to 0.653 vs. LIANA+ 0.760 to 0.873 and COMMOT 0.636 to 0.741; same 0 of 34 in 0.7.1). Fix in progress for 0.7.3.
 
 https://github.com/user-attachments/assets/cd3b07a4-be65-427e-be07-d0072885326e
 
@@ -91,7 +91,7 @@ Scanpy (normalize_total 10,000 → log1p → HVG 2,000 → PCA 50 → Leiden, un
 
 ### B. Real Public Benchmarks (Development & 5 External Held-Out Datasets)
 
-All external held-out datasets were evaluated with the frozen zero-tuning default. SOLSTICE v0.7.2 remains ahead of every comparator on **all 7 of 7** annotated real-tissue domain benchmarks (mean DLPFC ARI rises from 0.4783 to 0.5177; SeqFISH Embryo 0.4216 vs Scanpy 0.399 and Banksy 0.339).
+All external held-out datasets were evaluated with the frozen zero-tuning default. SOLSTICE v0.7.2 leads the tested comparators on **all 7 of 7** annotated real-tissue datasets in the table below (mean DLPFC ARI rises from 0.4783 to 0.5177; SeqFISH Embryo 0.4216 vs. Scanpy 0.399 and Banksy 0.339). For the broader independent 15-dataset comparison (where it leads overall and on imaging platforms, and trails STAGATE_pyG on unseen DLPFC sections), see Section B2 below.
 
 | Dataset (Split) | Cells / Spots | Scanpy + Leiden (u / s) | Banksy-style | SOLSTICE v0.7.2 | Runtime (GPU) |
 | :--- | ---: | :---: | :---: | :---: | :---: |
@@ -107,6 +107,28 @@ All external held-out datasets were evaluated with the frozen zero-tuning defaul
 | **Held-Out 3:** SeqFISH Mouse Embryo (351 genes, K=15) | 19,416 | 0.399 | 0.339 (λ=0.5) | **ARI 0.4216** (v0.7.1: 0.4336; 351/351 SVGs) | 3.47 s |
 | **Held-Out 4:** Visium Human Lymph Node (36,601 genes) | 4,035 | — | — | **Decoys 0/20 targ, 0/20 PF (p & q)**; canonical 0/7 (CCL21→CCR7 p = 0.099, q = 0.70) | 10.50 s |
 | **Held-Out 5:** 10x Xenium Breast Cancer Rep1 (313 genes, K=10) | 167,780 | — | — | Fit + SVGs 90.1 s GPU; **312/313 real SVGs** (123 tiles) vs 11/313 p / 3/313 q coordinate-shuffled; **0/20 shuffled CCC decoys** (med p = 0.765); 4/20 real decoys; canonical 0/3 at FDR 5% (CXCL12→CXCR4 p = 0.032, q = 0.097, 14.1 μm) | 90.1 s / 110.91 s |
+
+
+### B2. Independent 15-Dataset Open Benchmark (v0.7.2 vs. v0.7.1 and Incumbents, Audited)
+
+On 15 annotated unseen open datasets (7 unseen `spatialLIBD` DLPFC Visium slides + 8 unseen SDMBench imaging-platform datasets; tie tolerance 0.015), SOLSTICE 0.7.2 leads overall on median ARI (0.5413 fixed-K, 0.5450 auto-K) and on the 8 imaging platforms, while trailing STAGATE_pyG on the 7 unseen DLPFC sections (fixed-K: 1 win, 3 ties, 3 losses):
+
+| Method | All-15 Median ARI (Mean) | Unseen DLPFC-7 Median ARI | SDMBench-8 Median ARI |
+| :--- | ---: | ---: | ---: |
+| SOLSTICE 0.7.2 (fixed-K) | 0.5413 (0.5744) | 0.4970 | 0.6480 |
+| SOLSTICE 0.7.2 (auto-K) | 0.5450 (0.5644) | 0.5372 | 0.6421 |
+| SOLSTICE 0.7.1 (fixed-K) | 0.5818 (0.5564) | 0.4893 | 0.6498 |
+| STAGATE_pyG (1000 ep) | 0.4882 (0.4837) | 0.5170 | 0.3976 |
+| Banksy_py 0.0.7 | 0.4774 (0.4680) | 0.4128 | 0.5816 |
+| GraphST 1.1.1 | 0.4390 (0.4326) | 0.4675 | 0.3849 |
+| BayesSpace 1.20.2 (Visium) | 0.4031 (0.4264) | 0.4031 | — |
+| SpaGCN 1.2.7 (14/15) | 0.2684 (0.2424) | 0.2852 | 0.2516 |
+| Scanpy + Leiden (unscaled) | 0.1767 (0.1728) | 0.1805 | 0.1707 |
+| Scanpy + Leiden (scaled) | 0.1374 (0.1284) | 0.1221 | 0.1454 |
+
+- **Wins:** Leads overall median ARI (0.5413 fixed-K) and SDMBench-8 (0.6480 vs. Banksy_py 0.5816 [6W/0T/2L] and STAGATE_pyG 0.3976 [7W/1T/0L]). Fixes 0.7.1 library-size confounding on Poisson compositional (993/1,000 to 0/1,000), 18 real-cell thinning regimes (64–1,000/1,000 to 0–2/1,000, K = 1), and Gamma-Poisson(0.3) (189–200/200 to 0–1/200, K = 1).
+- **Losses:** Trails STAGATE_pyG on the 7 unseen DLPFC slides (fixed-K 0.4970 vs. 0.5170, 1W/3T/3L; drops sharply on 151672, 0.5379 vs. >0.73), splits with GraphST (0.4675, 3W/2T/2L), and trails Banksy_py on `osmFISH` (0.6211 vs. 0.6807) and `STARmap BZ9` (0.5043 vs. 0.5350). Note also that fixed-K all-15 median ARI is lower than 0.7.1 (0.5413 vs. 0.5818), while mean ARI is higher (0.5744 vs. 0.5564).
+- **Cell-cell communication (3 Kuppe MI heart-infarct slides, in-tissue spots):** 0 of 34 canonical LR pairs called at q < 0.05 in both 0.7.1 and 0.7.2 (AUROC 0.449–0.653 vs. LIANA+ 0.760–0.873 and COMMOT 0.636–0.741; role-swap null symmetric at 0–1/20).
 
 ### C. Smooth-GRF CCC Null Calibration (v0.7.0)
 
