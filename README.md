@@ -15,6 +15,8 @@ SOLSTICE (v0.7.0) is a unified spatial transcriptomics framework with **zero tun
 - **Multi-sample & wide-FOV fidelity:** Per-sample SVG standardization, rank-transformation, trace-weighting, and absent-donor Whittle skipping (#8) plus full-tile two-pass Welch counting across all four overlapping quadrants (#9), contributed by [@birnayt](https://github.com/birnayt).
 - **Causal cell–cell communication (CCC):** Full-nuisance Harville REML on unprojected targets, FWL orthogonalization on instruments, 95% profile-REML CI variance maximization, Nyquist-hybrid SPDE–DEC / 2× FFT quadrature, and a matrix-free all-gene ACAT score test (19.91 GB peak RSS at 1M × 5k, down from 58.18 GB).
 
+> **Known issues (v0.7.1):** SVG calls are confounded by sequencing depth: on a depth-preserving DLPFC 151673 null, 3,988 of 4,000 genes are called at q < 0.05 (4 domains); on a synthetic grid rising from 75 to 3,000 UMI, 173, 160, and 175 of 400 are called (0 at constant depth). P-values also depend on input row order (up to 0.64 change). Fix in progress for v0.7.2.
+
 ---
 
 ## Visual Overview
