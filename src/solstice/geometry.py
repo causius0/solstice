@@ -50,6 +50,44 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     N = coords2d.shape[0]
     ord_c = canonical_cell_order(coords2d)
     c_ord = coords2d[ord_c]
+    # Exact symmetric handling of duplicate coordinates: triangulate unique coordinates once
+    # and expand edges/weights symmetrically across coincident cells so row order never affects topology.
+    uniq_c, inv_ord, cnt_u = np.unique(c_ord, axis=0, return_inverse=True, return_counts=True)
+    if len(uniq_c) < N and len(uniq_c) >= 4:
+        edges_u, elen_u, star0_u, star1_u, area_u, perim_u = _exact_delaunay_2d(uniq_c, h0, r_char)
+        inv_orig = np.empty(N, dtype=np.int64)
+        inv_orig[ord_c] = inv_ord
+        groups = [[] for _ in range(len(uniq_c))]
+        for idx_i in range(N):
+            groups[int(inv_orig[idx_i])].append(idx_i)
+        d_floor = max(1e-3 * h0, 1e-8)
+        eu_list, ev_list, el_list, s1_list = [], [], [], []
+        for k_e in range(len(edges_u)):
+            ga = groups[int(edges_u[k_e, 0])]
+            gb = groups[int(edges_u[k_e, 1])]
+            w_split = float(star1_u[k_e]) / float(len(ga) * len(gb))
+            el_e = float(elen_u[k_e])
+            for ia in ga:
+                for ib in gb:
+                    eu_list.append(min(ia, ib))
+                    ev_list.append(max(ia, ib))
+                    el_list.append(el_e)
+                    s1_list.append(w_split)
+        for grp in groups:
+            if len(grp) > 1:
+                w_dup = 1.0 / float(len(grp) - 1)
+                for a_i in range(len(grp)):
+                    for b_i in range(a_i + 1, len(grp)):
+                        eu_list.append(min(grp[a_i], grp[b_i]))
+                        ev_list.append(max(grp[a_i], grp[b_i]))
+                        el_list.append(d_floor)
+                        s1_list.append(w_dup)
+        edges_exp = np.column_stack([np.asarray(eu_list, dtype=np.int64), np.asarray(ev_list, dtype=np.int64)])
+        elen_exp = np.asarray(el_list, dtype=np.float64)
+        star1_exp = np.asarray(s1_list, dtype=np.float64)
+        star0_exp = star0_u[inv_orig] / cnt_u[inv_orig].astype(np.float64)
+        return edges_exp, elen_exp, star0_exp, star1_exp, area_u, perim_u
+
     try:
         tri = Delaunay(c_ord)
     except Exception as exc:
@@ -782,20 +820,25 @@ class SpatialComplex:
             x = x + omega * (inv_d[:, None] * r)
             return x
 
-        X = np.zeros_like(B)
-        R = B.copy()
+        bn_raw = np.sqrt(np.sum(B ** 2, axis=0))
+        bn_cut = 1e-15 * max(float(np.max(bn_raw)) if bn_raw.size else 0.0, 1.0)
+        nz_col = bn_raw > bn_cut
+        if not np.any(nz_col):
+            return np.zeros_like(B)
+        bn_nz = bn_raw[nz_col]
+        R = B[:, nz_col] / bn_nz[None, :]
+        X_nz = np.zeros_like(R)
         Z = vcycle(0, R) if n_lvl > 0 else (inv_ds[0][:, None] * R)
         P_dir = Z.copy()
         rz = np.sum(R * Z, axis=0)
-        bn = np.sqrt(np.sum(B ** 2, axis=0)) + 1e-12
         rel = 1.0
         for _ in range(maxiter):
             AP = A0 @ P_dir
             pAp = np.sum(P_dir * AP, axis=0)
             a = np.where(pAp > 1e-18, rz / np.maximum(pAp, 1e-18), 0.0)
-            X += P_dir * a[None, :]
+            X_nz += P_dir * a[None, :]
             R -= AP * a[None, :]
-            rel = float(np.max(np.sqrt(np.sum(R ** 2, axis=0)) / bn))
+            rel = float(np.max(np.sqrt(np.sum(R ** 2, axis=0))))
             if rel < tol:
                 break
             Z = vcycle(0, R) if n_lvl > 0 else (inv_ds[0][:, None] * R)
@@ -809,6 +852,8 @@ class SpatialComplex:
                 RuntimeWarning,
                 stacklevel=2,
             )
+        X = np.zeros_like(B)
+        X[:, nz_col] = X_nz * bn_nz[None, :]
         return X
 
     def _batch_amg_pcg_cuda(self, As_t, inv_ds_t, Ps_t, PTs_t, L_c, M_t, F2: np.ndarray, tol: float = 1e-4, maxiter: int = 300) -> np.ndarray:
@@ -837,20 +882,26 @@ class SpatialComplex:
         for c0 in range(0, C, chunk_c):
             c1 = min(C, c0 + chunk_c)
             B = M_t * torch.from_numpy(np.ascontiguousarray(F2[:, c0:c1], dtype=np.float32)).cuda()
-            X = torch.zeros_like(B)
-            R = B.clone()
+            bn_raw = torch.sqrt(torch.sum(B * B, dim=0))
+            bn_max = float(torch.max(bn_raw).item()) if bn_raw.numel() else 0.0
+            nz_mask = bn_raw > (1e-12 * max(bn_max, 1.0))
+            if not bool(torch.any(nz_mask).item()):
+                out[:, c0:c1] = 0.0
+                continue
+            bn_nz = bn_raw[nz_mask]
+            R = B[:, nz_mask] / bn_nz[None, :]
+            X_nz = torch.zeros_like(R)
             Z = vcycle(0, R) if n_lvl > 0 else (inv_ds_t[0] * R)
             P_dir = Z.clone()
             rz = torch.sum(R * Z, dim=0)
-            bn = torch.sqrt(torch.sum(B * B, dim=0)).clamp_min(1e-12)
             rel = 1.0
             for _ in range(maxiter):
                 AP = torch.sparse.mm(A0_t, P_dir)
                 pAp = torch.sum(P_dir * AP, dim=0)
                 a = torch.where(pAp > 1e-18, rz / pAp.clamp_min(1e-18), torch.zeros_like(rz))
-                X = X + P_dir * a[None, :]
+                X_nz = X_nz + P_dir * a[None, :]
                 R = R - AP * a[None, :]
-                rel = float(torch.max(torch.sqrt(torch.sum(R * R, dim=0)) / bn).item())
+                rel = float(torch.max(torch.sqrt(torch.sum(R * R, dim=0))).item())
                 if rel < tol:
                     break
                 Z = vcycle(0, R) if n_lvl > 0 else (inv_ds_t[0] * R)
@@ -859,7 +910,9 @@ class SpatialComplex:
                 P_dir = Z + P_dir * b[None, :]
                 rz = rz2
             worst_rel = max(worst_rel, rel)
-            out[:, c0:c1] = X.cpu().numpy().astype(np.float64)
+            X_full = torch.zeros_like(B)
+            X_full[:, nz_mask] = X_nz * bn_nz[None, :]
+            out[:, c0:c1] = X_full.cpu().numpy().astype(np.float64)
         if worst_rel > 5.0 * tol:
             warnings.warn(
                 f"SOLSTICE CUDA AMG-PCG reached maxiter={maxiter} with relative residual {worst_rel:.2e} > tol={tol:.1e}.",

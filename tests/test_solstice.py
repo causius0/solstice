@@ -1035,15 +1035,14 @@ def test_crossfit_spatial_null_gate_controls_highdim_and_preserves_weak_power():
     gx60, gy60 = np.meshgrid(np.arange(60, dtype=float), np.arange(60, dtype=float))
     c60 = np.column_stack([gx60.ravel(), gy60.ravel()])
     y60 = (c60[:, 0] // 15).astype(int)
-    r60 = np.random.default_rng(500)
     lam60 = np.full((len(c60), 400), 1.0 / 400.0)
     for k in range(4):
         lam60[y60 == k, k * 8 : (k + 1) * 8] *= 10.0
-    X60 = sp.csr_matrix(r60.poisson(lam60).astype(np.float64))
     aris60 = []
     for s60 in range(3):
+        X60 = sp.csr_matrix(np.random.default_rng(500 + s60).poisson(lam60).astype(np.float64))
         res60 = SOLSTICE(device="cpu", seed=s60).fit(X60, c60, n_domains=None)
-        assert res60.n_domains >= 2, f"1 UMI/bin 60x60 stripes seed={s60} collapsed to K=1"
+        assert res60.n_domains >= 2, f"1 UMI/bin 60x60 stripes draw={s60} collapsed to K=1"
         aris60.append(adjusted_rand_score(y60, res60.domains))
     assert float(np.mean(aris60)) > 0.40, f"Low 1 UMI/bin 60x60 mean ARI: {aris60}"
 
@@ -1203,3 +1202,311 @@ def test_v072_regular_grid_permutation_and_zero_drift_count_transform():
     m_off = SOLSTICE(device="cpu", seed=0)
     m_off.fit_anndata(a_raw, n_domains=2, run_svgs=False, normalize=False)
     assert m_off.domain_model_._count_model_pg is None
+
+
+def test_v073_column_row_combined_shuffle_and_multi_seed_invariance():
+    """Verify exact column-, row-, and combined-shuffle invariance plus multi-seed stability on both SVGs and domains."""
+    rng = np.random.default_rng(7301)
+    coords = _jittered_grid(16, 16, 10.0, rng)
+    N, G = len(coords), 60
+    dom_true = (coords[:, 0] > 80.0).astype(int)
+    lib = np.round(400.0 + 1200.0 * (coords[:, 1] / 160.0)).astype(np.float64)
+    p_base = rng.dirichlet(np.full(G, 1.0))
+    rates = np.outer(lib, p_base)
+    rates[dom_true == 1, :15] *= 4.0
+    rates[dom_true == 0, 15:30] *= 4.0
+    X_raw = sp.csr_matrix(rng.poisson(rates).astype(np.float64))
+    gnames = [f"gene_{i}" for i in range(G)]
+
+    m0 = SOLSTICE(device="cpu", seed=0)
+    r0 = m0.fit(X_raw, coords, n_domains=None, gene_names=gnames)
+    s0 = m0.find_svgs(X_raw, gene_names=gnames)
+    p0 = s0.table.set_index("gene")["p_val"]
+    q0 = s0.table.set_index("gene")["q_val"]
+
+    col_p = rng.permutation(G)
+    row_p = rng.permutation(N)
+    for tag, rp, cp in [
+        ("col_only", np.arange(N), col_p),
+        ("row_only", row_p, np.arange(G)),
+        ("combined", row_p, col_p),
+    ]:
+        Xp = X_raw[rp][:, cp]
+        cp_coords = coords[rp]
+        gn_p = [gnames[i] for i in cp]
+        mp = SOLSTICE(device="cpu", seed=0)
+        rp_dom = mp.fit(Xp, cp_coords, n_domains=None, gene_names=gn_p)
+        sp_svg = mp.find_svgs(Xp, gene_names=gn_p)
+        pp = sp_svg.table.set_index("gene").loc[gnames, "p_val"]
+        qp = sp_svg.table.set_index("gene").loc[gnames, "q_val"]
+        ari_inv = float(adjusted_rand_score(r0.domains[rp], rp_dom.domains))
+        max_dp = float(np.max(np.abs(p0.values - pp.values)))
+        flips = int(np.sum((q0.values < 0.05) != (qp.values < 0.05)))
+        assert rp_dom.n_domains == r0.n_domains, f"{tag} changed auto-K: {r0.n_domains} -> {rp_dom.n_domains}"
+        assert ari_inv >= 0.999, f"{tag} domain ARI drifted: {ari_inv:.6f}"
+        assert max_dp < 1e-10, f"{tag} SVG p-values drifted: max|dp|={max_dp:.2e}"
+        assert flips == 0, f"{tag} flipped {flips} SVG calls"
+
+    for sd in range(1, 5):
+        ms = SOLSTICE(device="cpu", seed=sd)
+        rs_dom = ms.fit(X_raw, coords, n_domains=None, gene_names=gnames)
+        ss_svg = ms.find_svgs(X_raw, gene_names=gnames)
+        qs = ss_svg.table.set_index("gene").loc[gnames, "q_val"]
+        ari_sd = float(adjusted_rand_score(r0.domains, rs_dom.domains))
+        flips_sd = int(np.sum((q0.values < 0.05) != (qs.values < 0.05)))
+        assert rs_dom.n_domains == r0.n_domains, f"seed {sd} changed auto-K: {r0.n_domains} -> {rs_dom.n_domains}"
+        assert ari_sd >= 0.999, f"seed {sd} domain ARI drifted: {ari_sd:.6f}"
+        assert flips_sd <= 2, f"seed {sd} flipped {flips_sd}/{G} SVG calls (exceeds Monte Carlo tolerance)"
+
+
+def test_v073_zero_inflated_minority_expressed_depth_block_and_gradient_nulls():
+    """Verify 10%, 30%, and 60% expressed zero-inflated genes (Poisson & NB) produce <= nominal false SVGs under 5x block and 10x gradient."""
+    from solstice.svg import find_svgs
+
+    rng = np.random.default_rng(7302)
+    coords = _jittered_grid(24, 24, 10.0, rng)
+    N, G = len(coords), 150
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    p_g = rng.dirichlet(np.full(G, 1.0))
+    dep_blk = np.where(coords[:, 0] < 120.0, 1000.0, 5000.0)
+    dep_grad = np.linspace(500.0, 5000.0, 24)[np.clip((coords[:, 0] // 10).astype(int), 0, 23)]
+
+    for frac_on in (0.10, 0.30, 0.60):
+        for tag, dep in [("5x_block", dep_blk), ("10x_grad", dep_grad)]:
+            on = rng.random((N, G)) < frac_on
+            mu_c = dep[:, None] * p_g[None, :] / frac_on
+            X_zi = sp.csr_matrix(rng.poisson(np.where(on, mu_c, 0.0)).astype(np.float64))
+            rs = find_svgs(dec, X_zi, seed=0)
+            nq = int(np.sum(rs.qvals < 0.05))
+            assert nq <= 2, f"ZI frac_on={frac_on} {tag} inflated false SVGs: {nq}/{G}"
+        on_nb = rng.random((N, G)) < frac_on
+        mu_nb = dep_blk[:, None] * p_g[None, :] / frac_on
+        X_zinb = sp.csr_matrix(rng.poisson(np.where(on_nb, rng.gamma(1.0, mu_nb), 0.0)).astype(np.float64))
+        rs_nb = find_svgs(dec, X_zinb, seed=0)
+        nq_nb = int(np.sum(rs_nb.qvals < 0.05))
+        assert nq_nb <= 2, f"ZINB frac_on={frac_on} 5x_block inflated false SVGs: {nq_nb}/{G}"
+
+
+def test_v073_mixed_region_noise_half_stays_one_cluster():
+    """Verify pure-noise half beside structured domains stays in one dominant cluster (dom_frac >= 0.90) with 0/180 null SVGs."""
+    from solstice.svg import find_svgs
+
+    rng = np.random.default_rng(42)
+    N, G = 4000, 200
+    coords = np.column_stack([rng.uniform(0.0, 100.0, N), rng.uniform(0.0, 50.0, N)])
+    left = coords[:, 0] < 50.0
+    top = coords[:, 1] >= 25.0
+    rates = np.full((N, G), 1.5, dtype=np.float64)
+    rates[left & top, 0:10] = 5.0
+    rates[left & top, 10:20] = 1.0
+    rates[left & (~top), 0:10] = 1.0
+    rates[left & (~top), 10:20] = 5.0
+    rates[~left, 0:20] = 3.0
+    X_s4 = sp.csr_matrix(rng.poisson(rates).astype(np.float32))
+
+    m = SOLSTICE(device="cpu", seed=0)
+    rd = m.fit(X_s4, coords, n_domains=None)
+    rs = find_svgs(m.complex_, X_s4, seed=0)
+    _, cnts = np.unique(rd.domains[~left], return_counts=True)
+    dom_frac = float(cnts.max() / int(np.sum(~left)))
+    assert rd.n_domains <= 4, f"Mixed-region noise half over-split into K={rd.n_domains}"
+    assert dom_frac >= 0.90, f"Mixed-region noise half fractured: dom_frac={dom_frac:.3f}"
+    assert int(np.sum(rs.qvals[:20] < 0.05)) == 20, "Missed true SVGs in mixed-region fixture"
+    assert int(np.sum(rs.qvals[20:] < 0.05)) <= 1, f"Null SVGs inflated in mixed-region fixture: {int(np.sum(rs.qvals[20:] < 0.05))}/180"
+
+
+def test_v073_large_n_pure_depth_null_stays_k1_and_weak_disk_power():
+    """Verify exact Multinomial sufficiency numerator keeps large-N pure depth nulls at K=1 and analytic residuals preserve weak focal disk power."""
+    from solstice.svg import find_svgs
+
+    # 1. Large-N (25,000 spots) pure 10x spatial depth gradient null: must stay K=1 (no sqrt(N) EB-shrinkage bias!)
+    rng = np.random.default_rng(7346)
+    side = 160
+    gx, gy = np.meshgrid(np.arange(side, dtype=float), np.arange(side, dtype=float))
+    c_big = np.column_stack([gx.ravel(), gy.ravel()])[:25_000] + rng.uniform(-0.2, 0.2, (25_000, 2))
+    dep_big = 100.0 + 900.0 * (c_big[:, 0] / side)
+    pg_big = rng.dirichlet(np.full(40, 1.0))
+    X_big = sp.csr_matrix(rng.poisson(dep_big[:, None] * pg_big[None, :]).astype(np.float32))
+    m_big = SOLSTICE(device="cpu", seed=0)
+    rd_big = m_big.fit(X_big, c_big, n_domains=None)
+    assert rd_big.n_domains == 1, f"Large-N pure depth null hallucinated K={rd_big.n_domains} (cv_z={m_big.domain_model_.cv_zstat_:.2f})"
+
+    # 2. Weak r=5 disk (10 rare genes + 110 null genes, 120 UMI/spot, 4 reps): preserves power with low FDP!
+    gx4, gy4 = np.meshgrid(np.arange(40, dtype=float), np.arange(40, dtype=float))
+    c40 = np.column_stack([gx4.ravel(), gy4.ravel()])
+    in_disk = np.hypot(c40[:, 0] - 20.0, c40[:, 1] - 20.0) <= 5.0
+    dec40 = SpatialComplex(c40, device="cpu", seed=0)
+    tp_tot, fp_tot = 0, 0
+    for rep in range(4):
+        rr = np.random.default_rng(7350 + rep)
+        rates = np.full((len(c40), 120), 120.0 / 120.0, dtype=np.float64)
+        rates[:, :10] = 0.02
+        rates[in_disk, :10] = 0.18
+        Xw = sp.csr_matrix(rr.poisson(rates).astype(np.float32))
+        rs = find_svgs(dec40, Xw, seed=0)
+        q = rs.qvals < 0.05
+        tp_tot += int(q[:10].sum())
+        fp_tot += int(q[10:].sum())
+    assert tp_tot >= 10, f"Weak r=5 disk power collapsed: TP={tp_tot}/40"
+    assert fp_tot <= 6, f"Weak r=5 disk null FP inflated: FP={fp_tot}/440"
+
+
+def test_v073_linalg_error_propagates_probe_default_parity_and_50gene_9x_gradient():
+    """Verify LinAlgError is never swallowed in cross-fit null fold, find_svgs/SOLSTICE.find_svgs share default n_probes=192, and 50-gene 9x depth gradient stays K=1."""
+    import inspect
+    from solstice.svg import find_svgs
+
+    sig_fn = inspect.signature(find_svgs).parameters["n_probes"].default
+    sig_cls = inspect.signature(SOLSTICE.find_svgs).parameters["n_probes"].default
+    assert sig_fn == sig_cls == 192, f"n_probes default mismatch: find_svgs={sig_fn}, SOLSTICE.find_svgs={sig_cls}"
+
+    rng = np.random.default_rng(7347)
+    gx, gy = np.meshgrid(np.arange(10, dtype=float), np.arange(10, dtype=float))
+    c10 = np.column_stack([gx.ravel(), gy.ravel()])
+    dec10 = SpatialComplex(c10, device="cpu", seed=0)
+    dm = DomainModel(seed=0)
+    fold_A = dm._make_cv_split(dec10)
+    orig_svd = dm._project_weighted_svd
+    def _boom(*args, **kwargs):
+        raise np.linalg.LinAlgError("injected numerical failure")
+    dm._project_weighted_svd = _boom
+    try:
+        try:
+            dm._eval_crossfit_null_fold(dec10, rng.normal(size=(100, 20)), fold_A)
+            raise AssertionError("LinAlgError was silently swallowed in _eval_crossfit_null_fold!")
+        except np.linalg.LinAlgError:
+            pass
+    finally:
+        dm._project_weighted_svd = orig_svd
+
+    for sd in range(3):
+        rr = np.random.default_rng(7390 + sd)
+        L_box = float(np.sqrt(5000.0)) * 10.0
+        coords5 = rr.uniform(0.0, L_box, size=(5000, 2))
+        rate5 = 0.5 * (1.0 + 8.0 * (coords5[:, 0] / L_box))
+        X5 = sp.csr_matrix(rr.poisson(np.broadcast_to(rate5[:, None], (5000, 50))).astype(np.float32))
+        rd5 = SOLSTICE(device="cpu", seed=sd).fit(X5, coords5, n_domains=None)
+        assert rd5.n_domains == 1, f"50-gene 9x depth gradient seed={sd} split into K={rd5.n_domains}"
+
+
+def test_v073_duplicated_coords_invariance_and_state_basis_regression():
+    """Verify exact row-shuffle invariance with duplicated coordinates and state_basis residualization (no NameError)."""
+    from solstice import find_svgs
+
+    # 1. Duplicated coordinates row-shuffle invariance (exact symmetric triangulation expansion; no anndata required)
+    rng = np.random.default_rng(7305)
+    gx, gy = np.meshgrid(np.arange(12, dtype=float), np.arange(12, dtype=float))
+    base_c = np.column_stack([gx.ravel(), gy.ravel()])
+    coords_dup = np.vstack([base_c, base_c[:36]])  # 180 spots, 36 exact duplicates
+    X_dup = sp.csr_matrix(rng.poisson(2.0, size=(len(coords_dup), 30)).astype(np.float32))
+    m1 = SOLSTICE(device="cpu", seed=0)
+    m1.fit(X_dup.copy(), coords_dup.copy(), n_domains=None)
+    p1 = m1.find_svgs(X_dup.copy()).pvals
+
+    perm = rng.permutation(len(coords_dup))
+    m2 = SOLSTICE(device="cpu", seed=0)
+    m2.fit(X_dup[perm].copy(), coords_dup[perm].copy(), n_domains=None)
+    p2 = m2.find_svgs(X_dup[perm].copy()).pvals
+    assert float(np.max(np.abs(p1 - p2))) < 1e-12
+
+    # 2. Regression test for find_svgs(..., state_basis=...) (both count and continuous inputs) & exposure_mode
+    dec = SpatialComplex(base_c, device="cpu", seed=0)
+    sb = rng.normal(0.0, 1.0, size=(len(base_c), 3))
+    X_cont = rng.normal(0.0, 1.0, size=(len(base_c), 20)).astype(np.float32)
+    rs_c = find_svgs(dec, X_cont, state_basis=sb, seed=0)
+    assert rs_c.pvals.shape == (20,) and np.all(np.isfinite(rs_c.pvals))
+    assert rs_c.exposure_mode == "off"
+
+    X_cnt = sp.csr_matrix(rng.poisson(3.0, size=(len(base_c), 20)).astype(np.float32))
+    rs_k = find_svgs(dec, X_cnt, state_basis=sb, seed=0)
+    assert rs_k.pvals.shape == (20,) and np.all(np.isfinite(rs_k.pvals))
+    assert rs_k.exposure_mode == "off"
+    rs_raw = find_svgs(dec, X_cnt, seed=0)
+    assert rs_raw.exposure_mode == "raw"
+
+
+def test_v073_e6_count_resolution_recovery_controls_and_warnings():
+    """Verify E6a (layers['counts'] & raw.X), E6b (exact recovery + 6 neg/3 pos controls + dtype-bound fail-safe), E6c (0/1 off + warn), E6d (continuous off + warn)."""
+    import warnings
+    from solstice.canonical import recover_exact_counts
+
+    rng = np.random.default_rng(7306)
+    gx, gy = np.meshgrid(np.arange(20, dtype=float), np.arange(20, dtype=float))
+    coords = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (400, 2))
+    xb = (coords[:, 0] - coords[:, 0].min()) / (coords[:, 0].max() - coords[:, 0].min())
+    dep = np.where(xb < 0.5, 100.0, 500.0)
+    p_g = rng.dirichlet(np.full(60, 1.0))
+    X_int = sp.csr_matrix(rng.poisson(dep[:, None] * p_g[None, :]).astype(np.float32))
+    # Build CP10k + log1p float32 matrix
+    ls = np.maximum(np.asarray(X_int.sum(1), dtype=np.float64), 1e-12)
+    X_lin = sp.csr_matrix((X_int.toarray() * (1e4 / ls)).astype(np.float32))
+    X_log = sp.csr_matrix(np.log1p(X_lin.toarray()).astype(np.float32))
+
+    # Pure-NumPy/SciPy E6b recovery & negative-control checks (run unconditionally without anndata)
+    C_lin, info_lin = recover_exact_counts(X_lin)
+    assert C_lin is not None and info_lin["verified"] and info_lin["mode"] == "linear"
+    assert (C_lin - X_int).nnz == 0
+    X_log_z = X_log.tocsr(copy=True)
+    X_log_z.data[0] = 0.0
+    C_lz, inf_lz = recover_exact_counts(X_log_z)
+    assert C_lz is not None and inf_lz["verified"]
+
+    Xd = X_int.toarray().astype(np.float64)
+    assert recover_exact_counts(((Xd - Xd.mean(0)) / np.maximum(Xd.std(0), 1e-8)).astype(np.float32))[0] is None
+    X_l2 = sp.csr_matrix(np.log2(X_lin.toarray() + 1.0).astype(np.float32))
+    assert recover_exact_counts(X_l2, log_base=None)[0] is None
+    Xj = X_log.copy()
+    Xj.data = np.maximum(Xj.data + rng.normal(0.0, 1e-4, size=Xj.data.size), 0.0).astype(np.float32)
+    assert recover_exact_counts(Xj)[0] is None
+    assert recover_exact_counts(sp.csr_matrix((Xd / rng.uniform(0.5, 3.0, size=Xd.shape[1])[None, :]).astype(np.float32)))[0] is None
+
+    X_dense_hi = (10_000 + rng.integers(0, 50, size=(30, 10))).astype(np.float64)
+    X_dh_log = np.log1p(X_dense_hi * (1e4 / X_dense_hi.sum(1, keepdims=True))).astype(np.float32)
+    assert recover_exact_counts(X_dh_log)[0] is None
+
+    # AnnData-specific E6a/E6b/E6c/E6d checks (skipped cleanly in minimal .[dev] CI without anndata)
+    ad = pytest.importorskip("anndata")
+
+    # E6a(1): layers['counts']
+    a_lay = ad.AnnData(X=X_log.copy(), obsm={"spatial": coords.copy()}, layers={"counts": X_int.copy()})
+    m_lay = SOLSTICE(device="cpu", seed=0)
+    m_lay.fit_anndata(a_lay, n_domains=None, run_svgs=True)
+    assert a_lay.uns["solstice_meta"]["depth_model"] == "count"
+    assert a_lay.uns["solstice_meta"]["count_source"] == "layers['counts']"
+    assert m_lay.domain_result_.n_domains == 1
+    assert int((a_lay.var["solstice_svg_qval"] < 0.05).sum()) == 0
+
+    # E6a(2): raw.X
+    a_raw = ad.AnnData(X=X_int.copy(), obsm={"spatial": coords.copy()})
+    a_raw.raw = a_raw.copy()
+    a_raw.X = X_log.copy()
+    m_raw = SOLSTICE(device="cpu", seed=0)
+    m_raw.fit_anndata(a_raw, n_domains=None, run_svgs=True)
+    assert a_raw.uns["solstice_meta"]["depth_model"] == "count"
+    assert a_raw.uns["solstice_meta"]["count_source"] == "raw.X"
+    assert m_raw.domain_result_.n_domains == 1
+
+    # E6b: exact recovery from log1p(CP10k) without layers/raw
+    a_rec = ad.AnnData(X=X_log.copy(), obsm={"spatial": coords.copy()})
+    m_rec = SOLSTICE(device="cpu", seed=0)
+    m_rec.fit_anndata(a_rec, n_domains=None, run_svgs=True)
+    assert a_rec.uns["solstice_meta"]["depth_model"] == "count"
+    assert a_rec.uns["solstice_meta"]["count_source"] == "recovered_log1p"
+    assert m_rec.domain_result_.n_domains == 1
+    assert int((a_rec.var["solstice_svg_qval"] < 0.05).sum()) == 0
+
+    # E6c: binary 0/1 stays depth_model='off' + warns once
+    a_bin = ad.AnnData(X=sp.csr_matrix(np.clip(X_int.toarray(), 0.0, 1.0).astype(np.float32)), obsm={"spatial": coords.copy()})
+    with warnings.catch_warnings(record=True) as w_bin:
+        warnings.simplefilter("always")
+        SOLSTICE(device="cpu", seed=0).fit_anndata(a_bin, n_domains=None, run_svgs=False)
+    assert a_bin.uns["solstice_meta"]["depth_model"] == "off"
+    assert any("depth model is OFF" in str(w.message) for w in w_bin)
+
+    # E6d: continuous z-scored stays depth_model='off' + warns once
+    a_cont = ad.AnnData(X=((Xd - Xd.mean(0)) / np.maximum(Xd.std(0), 1e-8)).astype(np.float32), obsm={"spatial": coords.copy()})
+    with warnings.catch_warnings(record=True) as w_cont:
+        warnings.simplefilter("always")
+        SOLSTICE(device="cpu", seed=0).fit_anndata(a_cont, n_domains=None, run_svgs=False)
+    assert a_cont.uns["solstice_meta"]["depth_model"] == "off"
+    assert any("depth model is OFF" in str(w.message) for w in w_cont)

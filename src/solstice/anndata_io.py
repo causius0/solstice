@@ -6,13 +6,47 @@ import warnings
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-from .canonical import is_raw_integer_counts
+from .canonical import is_raw_integer_counts, recover_exact_counts
 from .geometry import SpatialComplex
 from .domains import DomainModel, DomainResult
 from .svg import find_svgs, SVGResult
 from .ccc import find_signaling, CCCResult
 
 _is_raw_integer_counts = is_raw_integer_counts
+
+
+
+def _resolve_anndata_counts(adata) -> tuple[np.ndarray | sp.spmatrix, bool, str, int]:
+    """Resolve raw integer counts from AnnData (E6a: X -> layers['counts'] -> raw.X; E6b: exact verified recovery).
+
+    Returns (X_resolved, is_count_matrix, count_source, n_rows_scale_ambiguous).
+    Never accepts binary 0/1 or unverified continuous inputs into the count model.
+    """
+    X_in = adata.X
+    if _is_raw_integer_counts(X_in):
+        return X_in, True, "X", 0
+    # E6a(1): adata.layers["counts"]
+    if "counts" in adata.layers:
+        X_lay = adata.layers["counts"]
+        if X_lay.shape == X_in.shape and _is_raw_integer_counts(X_lay):
+            return X_lay, True, "layers['counts']", 0
+    # E6a(2): adata.raw.X (exact same shape and var_names)
+    if adata.raw is not None:
+        try:
+            X_raw = adata.raw.X
+            if X_raw.shape == X_in.shape and np.array_equal(np.asarray(adata.raw.var_names), np.asarray(adata.var_names)):
+                if _is_raw_integer_counts(X_raw):
+                    return X_raw, True, "raw.X", 0
+        except Exception:
+            pass
+    # E6b: exact verified recovery from log1p(scale_i * C_ij) or linear (scale_i * C_ij)
+    log_base = None
+    if "log1p" in adata.uns and isinstance(adata.uns["log1p"], dict):
+        log_base = adata.uns["log1p"].get("base", None)
+    C_rec, info = recover_exact_counts(X_in, log_base=log_base)
+    if C_rec is not None and info.get("verified", False):
+        return C_rec, True, f"recovered_{info['mode']}", int(info.get("n_rows_scale_ambiguous", 0))
+    return X_in, False, "X_unverified", 0
 
 
 def _normalize_cp10k_log1p(X: np.ndarray | sp.spmatrix) -> np.ndarray | sp.spmatrix:
@@ -80,7 +114,7 @@ class SOLSTICE:
         coords: np.ndarray | None = None,
         gene_names: list[str] | np.ndarray | None = None,
         samples: np.ndarray | None = None,
-        n_probes: int = 96,
+        n_probes: int = 192,
         batch_genes: int | None = None,
     ) -> SVGResult:
         if coords is not None:
@@ -152,22 +186,34 @@ class SOLSTICE:
             samples = np.asarray(adata.obs[sample_key])
 
         X_in = adata.X
-        is_raw = _is_raw_integer_counts(X_in)
         norm_opt = normalize if normalize is not None else auto_normalize
-        if norm_opt is True:
-            do_norm = True
-        elif norm_opt is False:
+        if norm_opt is False:
+            X_counts = X_in
+            is_raw = False
+            count_source = "X_raw_disabled"
+            n_ambig_rows = 0
             do_norm = False
         else:
-            do_norm = is_raw
+            X_counts, is_raw, count_source, n_ambig_rows = _resolve_anndata_counts(adata)
+            do_norm = True if norm_opt is True else is_raw
         self._anndata_normalized_ = bool(do_norm)
-        # On raw integer counts with normalization enabled, use the exact depth-invariant count model
-        # directly for domains and SVGs (zero CP10k+log1p depth confounding) and CP10k+log1p for CCC.
         use_count_model = bool(do_norm and is_raw)
         self._anndata_count_model_ = use_count_model
+        self._anndata_count_source_ = count_source
+        self._anndata_depth_model_ = "count" if use_count_model else "off"
 
-        X_dom_svg = X_in if (use_count_model or not do_norm) else _normalize_cp10k_log1p(X_in)
-        X_ccc = None if (lr_pairs is None or len(lr_pairs) == 0) else (_normalize_cp10k_log1p(X_in) if do_norm else X_in)
+        if not use_count_model:
+            warnings.warn(
+                "SOLSTICE depth model is OFF (input is not raw integer counts and could not be exactly recovered "
+                "from layers['counts'], raw.X, or log1p/linear per-cell normalization; binary 0/1 matrices are also "
+                "excluded). Domain and SVG calls may follow sequencing-depth variation; pass raw integer counts for "
+                "depth-calibrated inference.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        X_dom_svg = X_counts if use_count_model else (X_in if not do_norm else _normalize_cp10k_log1p(X_in))
+        X_ccc = None if (lr_pairs is None or len(lr_pairs) == 0) else (_normalize_cp10k_log1p(X_counts) if use_count_model else (_normalize_cp10k_log1p(X_in) if do_norm else X_in))
 
         gene_names = np.asarray(adata.var_names)
         self.complex_ = SpatialComplex(coords, device=self.device, operator=self.operator, samples=samples, seed=self.seed)
@@ -187,6 +233,9 @@ class SOLSTICE:
             "lag1_coherence": float(dom_res.lag1_coherence),
             "n_spatial_genes": int(dom_res.n_spatial_genes),
             "normalized": bool(self._anndata_normalized_),
+            "depth_model": self._anndata_depth_model_,
+            "count_source": self._anndata_count_source_,
+            "n_rows_scale_ambiguous": int(n_ambig_rows),
         }
 
         if run_svgs:
@@ -198,6 +247,11 @@ class SOLSTICE:
             adata.var["solstice_svg_pval"] = svg_res.pvals
             adata.var["solstice_svg_qval"] = svg_res.qvals
             adata.var["solstice_svg_category"] = svg_res.categories
+            adata.uns["solstice_meta"]["svg_exposure_mode"] = svg_res.exposure_mode
+            adata.uns["solstice_meta"]["svg_exposure_max_log"] = float(svg_res.exposure_max_log)
+            adata.uns["solstice_meta"]["svg_exposure_rms_log"] = float(svg_res.exposure_rms_log)
+            adata.uns["solstice_meta"]["svg_n_half"] = int(svg_res.n_half)
+            adata.uns["solstice_meta"]["svg_achieved_rel_se"] = svg_res.achieved_rel_se
 
         if lr_pairs is not None and len(lr_pairs) > 0:
             ccc = self.find_signaling(
@@ -235,15 +289,21 @@ class SOLSTICE:
                 f"{len(missing)} fit genes missing from adata_new (first 5: {missing[:5]}). "
                 "Pass fill_missing_genes=True to zero-fill missing genes."
             )
+        X_src_all = adata_new.X
+        if self._anndata_count_model_:
+            X_res_new, ok_new, _, _ = _resolve_anndata_counts(adata_new)
+            if ok_new:
+                X_src_all = X_res_new
         if not missing:
-            X = adata_new[:, self.gene_names_].X
+            col_idx = [int(var_new.get_loc(g)) for g in self.gene_names_]
+            X = X_src_all[:, col_idx] if sp.issparse(X_src_all) else np.asarray(X_src_all)[:, col_idx]
         else:
             warnings.warn(
                 f"Zero-filling {len(missing)}/{len(self.gene_names_)} missing genes in transform_anndata().",
                 UserWarning,
                 stacklevel=2,
             )
-            X_src = adata_new.X
+            X_src = X_src_all
             N_new = adata_new.shape[0]
             G_fit = len(self.gene_names_)
             present_idx = [i for i, g in enumerate(self.gene_names_) if g in var_new]
