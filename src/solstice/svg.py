@@ -208,7 +208,7 @@ def _estimate_eb_ivw_exposure(
 
     for g0 in range(0, G, batch_genes):
         g1 = min(G, g0 + batch_genes)
-        Xb = X_csc[:, g0:g1].toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
+        Xb = (X_csc if (g0 == 0 and g1 == G) else X_csc[:, g0:g1]).toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
         fg = np.all(np.isfinite(Xb), axis=0)
         fin_g[g0:g1] = fg
         if not np.any(fg):
@@ -369,7 +369,7 @@ def _estimate_eb_ivw_exposure(
             fg = fin_g[g0:g1]
             if not np.any(fg):
                 continue
-            Xb = X_csc[:, g0:g1].toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
+            Xb = (X_csc if (g0 == 0 and g1 == G) else X_csc[:, g0:g1]).toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
             fi_loc = np.flatnonzero(fg)
             sXa = np.maximum(dec.solve_resolvent(Xb[:, fi_loc], lam_med), 0.0)
             g_glob = g0 + fi_loc
@@ -461,10 +461,26 @@ def find_svgs(
     ndim = dec.ndim
     lams = dec.lams[: min(4, len(dec.lams))]
     row_s1 = np.asarray(X.sum(axis=1), dtype=np.float64).ravel()
-    row_s2 = np.asarray(
-        X.power(2).sum(axis=1) if sp.issparse(X) else np.sum(np.asarray(X, dtype=np.float64) ** 2, axis=1),
-        dtype=np.float64,
-    ).ravel()
+    if sp.issparse(X):
+        row_s2 = np.zeros(N, dtype=np.float64)
+        _Xcsr_s2 = X if sp.isspmatrix_csr(X) else X.tocsr()
+        _indptr = _Xcsr_s2.indptr
+        _data = _Xcsr_s2.data
+        _step = 4_000_000
+        if len(_data) > 0:
+            _r_chunk = max(1, min(N, _step // max(int(len(_data) // max(N, 1)), 1)))
+            for _r0 in range(0, N, _r_chunk):
+                _r1 = min(N, _r0 + _r_chunk)
+                _p0, _p1 = int(_indptr[_r0]), int(_indptr[_r1])
+                if _p1 > _p0:
+                    _d = _data[_p0:_p1].astype(np.float64, copy=False)
+                    _starts = _indptr[_r0:_r1] - _p0
+                    _lens = np.diff(_indptr[_r0 : _r1 + 1])
+                    _nz = _lens > 0
+                    if np.any(_nz):
+                        row_s2[_r0:_r1][_nz] = np.add.reduceat(_d * _d, _starts[_nz])
+    else:
+        row_s2 = np.sum(np.asarray(X, dtype=np.float64) ** 2, axis=1)
     row_tie = np.round(row_s1, 8) + 1e-3 * np.round(np.sqrt(np.maximum(row_s2, 0.0)), 8)
     cell_order = canonical_cell_order(dec.coords, dec.sample_codes, tie_key=row_tie)
     rng = np.random.default_rng(seed + 303)
@@ -678,7 +694,7 @@ def find_svgs(
 
         for g0 in range(0, G, batch_genes):
             g1 = min(G, g0 + batch_genes)
-            Xb = X_csc[:, g0:g1].toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
+            Xb = (X_csc if (g0 == 0 and g1 == G) else X_csc[:, g0:g1]).toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
             gb = g1 - g0
             Q0_depth = None
             if use_count_model and lib_exp is not None:
@@ -697,7 +713,6 @@ def find_svgs(
                 ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
                 kappa4_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
                 fin_col = np.all(np.isfinite(Xb), axis=0)
-                pass
 
                 for s_i, idx_s in enumerate(dec.sample_indices):
                     ns = len(idx_s)

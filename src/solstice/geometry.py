@@ -533,7 +533,17 @@ def _build_single_sample_geometry(raw_c: np.ndarray, device: str, operator: str,
     tree = cKDTree(raw_c)
     q_pts = raw_c[np.random.default_rng(seed).choice(N, sample_n, replace=False)] if N > sample_n else raw_c
     dk, _ = tree.query(q_pts, k=min(k_char, N), workers=-1)
-    r_char = float(np.percentile(dk[:, -1], 95))
+    if np.any(dk[:, -1] <= 0.0):
+        u_c = np.unique(raw_c, axis=0)
+        if len(u_c) >= 2:
+            u_tree = cKDTree(u_c)
+            u_q = u_c[np.random.default_rng(seed).choice(len(u_c), min(len(u_c), sample_n), replace=False)] if len(u_c) > sample_n else u_c
+            dku, _ = u_tree.query(u_q, k=min(k_char, len(u_c)), workers=-1)
+            r_char = float(np.percentile(dku[:, -1], 95))
+        else:
+            r_char = max(h0, 1e-8)
+    else:
+        r_char = float(np.percentile(dk[:, -1], 95))
 
     use_delaunay = (
         (operator == "delaunay")

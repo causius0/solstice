@@ -614,8 +614,8 @@ def test_v060_matrix_free_sparse_ccc_parity_and_no_densification():
     out_sp = _prepare_sparse_transcriptome_state(X_sp, X_sp.tocsc(), W_geo, dec, 12, True, True, True, 0)
     U_sp, s_sp, V_sp, _, _, _, _, oof_idx, Y_pool_sp, proj_fn = out_sp
     assert U_sp.shape == (N, 12) and np.all(np.isfinite(s_sp)) and np.all(s_sp > 0)
-    from solstice.canonical import gcv_ridge_residual
-    Y_d, _ = gcv_ridge_residual(W_geo, X_raw, device="cpu")
+    from solstice.canonical import ols_orth_residual
+    Y_d, _ = ols_orth_residual(W_geo, X_raw, device="cpu")
     Y_d /= np.maximum(np.std(Y_d, axis=0, keepdims=True), 1e-8)
     _, s_dense, _ = np.linalg.svd(Y_d, full_matrices=False)
     assert np.allclose(s_sp[:4], s_dense[:4], rtol=1e-3), f"Sparse vs dense top-4 singular values diverged: {s_sp[:4]} vs {s_dense[:4]}"
@@ -1978,3 +1978,125 @@ def test_v080_transform_anndata_count_mode_rejects_negative_and_warns_continuous
         warnings.simplefilter("always")
         mb.transform_anndata(a_b1.copy())
     assert len(w_bin_tr) == 0, f"Unexpected warnings on binary transform_anndata: {[str(w.message) for w in w_bin_tr]}"
+
+
+def test_v090_duplicate_coords_h0_and_svg_recall():
+    """Duplicate coordinates must not collapse h0 or r_char to zero or destroy SVG recall."""
+    rng = np.random.default_rng(901)
+    gx, gy = np.meshgrid(np.arange(24, dtype=float), np.arange(24, dtype=float))
+    c0 = np.column_stack([gx.ravel(), gy.ravel()])
+    c_dup = np.vstack([c0, c0])
+    dec_u = SpatialComplex(c0, device="cpu", seed=0)
+    dec_d = SpatialComplex(c_dup, device="cpu", seed=0)
+    assert dec_d.h0 > 0.5 * dec_u.h0 and np.isfinite(dec_d.h0)
+    disk = np.hypot(c_dup[:, 0] - 11.5, c_dup[:, 1] - 11.5) <= 6.0
+    rt = np.full((len(c_dup), 120), 2.0)
+    rt[disk, :6] = 6.0
+    rt[~disk, 6:12] = 6.0
+    X = sp.csr_matrix(rng.poisson(rt).astype(np.float32))
+    from solstice import find_svgs
+    res = find_svgs(dec_d, X, seed=0)
+    assert int(np.sum(res.table.iloc[:12]["q_val"] < 0.05)) == 12
+    assert int(np.sum(res.table.iloc[12:]["q_val"] < 0.05)) <= 3
+
+
+def test_v090_inf_transform_anndata_zero_warning_value_error():
+    """Non-finite +Inf/-Inf in transform_anndata must raise ValueError with zero NumPy warnings."""
+    ad = pytest.importorskip("anndata")
+    rng = np.random.default_rng(902)
+    X = rng.poisson(2.0, (120, 12)).astype(np.float64)
+    c = rng.uniform(0.0, 20.0, (120, 2))
+    a = ad.AnnData(X.copy())
+    a.obsm["spatial"] = c
+    m = SOLSTICE(device="cpu", seed=0)
+    m.fit_anndata(a, n_domains=2, run_svgs=False)
+    for bad_v in (np.inf, -np.inf, np.nan):
+        X2 = X.copy()
+        X2[0, 0] = bad_v
+        a2 = ad.AnnData(X2)
+        a2.obsm["spatial"] = c
+        import warnings as _w
+        with _w.catch_warnings(record=True) as w:
+            _w.simplefilter("always")
+            with pytest.raises(ValueError):
+                m.transform_anndata(a2)
+            assert len(w) == 0, f"Unexpected warning for {bad_v}: {[str(x.message) for x in w]}"
+
+
+def test_v090_canonical_sparse_duplicates_and_gini_autok_weak2():
+    """Un-summed duplicate sparse entries are canonicalized; Gini self-doubling Kneedle keeps weak 2-domain at K=2."""
+    # Mutant-killing sparse duplicate checks: 0.5 + 0.5 = 1.0 (integer after sum) and 1 + 1 = 2 (NOT binary!)
+    X_half = sp.csr_matrix(([0.5, 0.5, 2.0], ([0, 0, 1], [0, 0, 1])), shape=(4, 4))
+    X_half.has_canonical_format = False
+    X_two = sp.csr_matrix(([1.0, 1.0], ([0, 0], [0, 0])), shape=(4, 4))
+    X_two.has_canonical_format = False
+    from solstice.canonical import is_raw_integer_counts, is_binary_count_matrix
+    assert is_raw_integer_counts(X_half)
+    assert not is_binary_count_matrix(X_two)
+    # Seed 103 over-split under v0.8.0's 0.15*base_jump rule; Gini self-doubling keeps K=2
+    rng = np.random.default_rng(103)
+    gx, gy = np.meshgrid(np.arange(40, dtype=float), np.arange(40, dtype=float))
+    c = np.column_stack([gx.ravel(), gy.ravel()])
+    y = (c[:, 1] >= 20.0).astype(int)
+    dep = 1.0 + 4.0 * (c[:, 0] / 39.0)
+    p = np.full((len(c), 60), 1.0 / 60.0)
+    p[y == 0, :6] *= 1.45
+    p[y == 1, 6:12] *= 1.45
+    p /= p.sum(axis=1, keepdims=True)
+    X = sp.csr_matrix(rng.poisson(dep[:, None] * 120.0 * p).astype(np.float32))
+    res = SOLSTICE(device="cpu", seed=0).fit(X, c, n_domains=None)
+    assert res.n_domains == 2
+    assert adjusted_rand_score(y, res.domains) > 0.95
+
+
+def test_v090_coloc_m1_bg_mask_bruteforce_parity():
+    """compute_specific_coloc must match brute-force dense P_{-ij} W P_{-ij} when pair genes are in, half-in, or outside bg_mask."""
+    from solstice.coloc_m1 import compute_specific_coloc, exposure_annihilator
+    from solstice.ccc import _MultiSampleREMLFFT, _spatial_poly_basis, multiscale_density_basis, _canonical_lex_order
+    rng = np.random.default_rng(903)
+    gx, gy = np.meshgrid(np.arange(10, dtype=float), np.arange(10, dtype=float))
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    N, G = len(coords), 24
+    X = sp.csr_matrix(rng.poisson(3.0, size=(N, G)).astype(np.float32))
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    Wg = np.hstack([np.ones((N, 1)), _spatial_poly_basis(dec), multiscale_density_basis(coords, dec)])
+    reml = _MultiSampleREMLFFT(dec, W_geo=Wg, seed=0)
+    f = np.empty(N, np.int64)
+    f[_canonical_lex_order(coords)] = np.random.default_rng(42).integers(0, 3, N)
+
+    # Background excludes genes 0, 1, 2 -> pair (4,5) both-in, (0,6) half-in, (0,1) both-out!
+    bg_mask = np.ones(G, dtype=bool)
+    bg_mask[:3] = False
+    pairs = np.array([(4, 5), (0, 6), (0, 1)], dtype=np.int64)
+    sc, pv, qv, _ = compute_specific_coloc(dec, X, pairs, reml, f, Wg, bg_mask=bg_mask, max_paracrine_scales=0, seed=0)
+
+    # Dense brute-force reference on contact scale K0
+    Xd = X.toarray().astype(np.float64)
+    L_exp = np.maximum(Xd.sum(axis=1), 1e-12)
+    q = np.sqrt(L_exp); q /= np.linalg.norm(q)
+    d_inv = 1.0 / np.sqrt(L_exp)
+    A = Xd * d_inv[:, None]
+    A -= np.outer(q, q @ A)
+    cn = np.linalg.norm(A, axis=0)
+    A /= np.maximum(cn[None, :], 1e-30)
+    K0 = (0.5 * (dec.G0 + dec.G0.T)).toarray()
+    q_anchor = int(np.argmax(q))
+    a_off = exposure_annihilator(q, K0 @ q, anchor=q_anchor)
+    c_off = 2.0 * q * a_off
+    W = K0 + np.diag(c_off) - np.outer(a_off, q) - np.outer(q, a_off)
+    n_bg = int(bg_mask.sum())
+    v = 1.0 + (n_bg - 1.0) / float(N - 1)
+    for k, (gi, gj) in enumerate(pairs):
+        keep = bg_mask.copy()
+        keep[gi] = False
+        keep[gj] = False
+        A_del = A[:, keep]
+        P_del = v * np.linalg.inv(v * np.eye(N) + A_del @ A_del.T)
+        M_del = P_del @ W @ P_del
+        d_del = np.diag(M_del)
+        ak = exposure_annihilator(q, -d_del * q, anchor=q_anchor)
+        bk = 2.0 * q * ak - d_del
+        B_del = M_del + np.diag(bk) - np.outer(q, ak) - np.outer(ak, q)
+        lk = B_del @ A[:, gi]; rk = B_del @ A[:, gj]
+        sc_ref = 0.5 * (float(lk @ A[:, gj]) + float(rk @ A[:, gi])) / np.sqrt(max(float((lk @ lk) * (rk @ rk)), 1e-30))
+        assert abs(float(sc[k]) - sc_ref) < 1e-11, f"pair {(gi, gj)}: got {sc[k]} vs ref {sc_ref}"

@@ -1479,57 +1479,53 @@ class DomainModel:
         return U_at, U_h1, v_edge
 
     def _select_auto_k_uncapped(self, F_clust: np.ndarray, reg_cov: float, order: np.ndarray | None = None):
-        """Self-extending cap-invariant auto-K over K = 1..max_cap with full-dataset refinement."""
+        """Uncapped self-doubling Kneedle auto-K with Gini concavity extension (zero base_jump cliff)."""
         N = F_clust.shape[0]
         k_n = min(N, 15_000)
         if N > k_n:
-            pos = np.linspace(0, N - 1, k_n, dtype=np.int64)
-            k_sub_idx = order[pos] if order is not None else pos
+            if order is not None:
+                sub_idx = order[np.linspace(0, N - 1, k_n, dtype=np.int64)]
+            else:
+                sub_idx = np.linspace(0, N - 1, k_n, dtype=np.int64)
+            F_k = F_clust[sub_idx]
         else:
-            k_sub_idx = order if order is not None else np.arange(N)
-        F_k = F_clust[k_sub_idx]
+            F_k = F_clust[order] if order is not None else F_clust
         abs_max_k = min(48, max(2, len(F_k) // 25))
-        window_k = min(12, abs_max_k)
+        ll_cache: dict[int, float] = {}
 
-        ks: list[int] = []
-        lls: list[float] = []
-        models = []
+        def _eval_k(k_val: int) -> float:
+            if k_val not in ll_cache:
+                cand = _FullCellTiedGMM._fit_deterministic_tied_gmm(
+                    F_k, n_components=k_val, reg_covar=reg_cov
+                )
+                ll_cache[k_val] = float(cand.score(F_k))
+            return ll_cache[k_val]
 
-        def _fit_k(K_c: int):
-            cand = _FullCellTiedGMM._fit_deterministic_tied_gmm(F_k, n_components=K_c, reg_covar=reg_cov)
-            ks.append(K_c)
-            lls.append(float(cand.score(F_k)))
-            models.append(cand)
-
-        for K_c in range(1, window_k + 1):
-            _fit_k(K_c)
-
-        base_jump = max(lls[1] - lls[0], 1e-8) if len(lls) >= 2 else 1e-8
-        while ks[-1] < abs_max_k:
-            tail_gain = max(0.0, lls[-1] - lls[-2])
-            if tail_gain > 0.15 * base_jump:
-                next_end = min(abs_max_k, ks[-1] + 6)
-                for K_c in range(ks[-1] + 1, next_end + 1):
-                    _fit_k(K_c)
+        # Start with [1..6] and double while the Kneedle elbow reaches the midpoint
+        # OR the curve is still essentially linear (mean normalized gap < 1/12, half a parabola's 1/6).
+        k_win = min(6, abs_max_k)
+        best_k = 2
+        while True:
+            vals = np.maximum.accumulate(np.array([_eval_k(k) for k in range(1, k_win + 1)], dtype=np.float64))
+            span = float(vals[-1] - vals[0])
+            if span <= 1e-12:
+                best_k = 2
+                break
+            yn = (vals - vals[0]) / span
+            gap = yn - np.linspace(0.0, 1.0, k_win)
+            best_k = max(2, int(np.argmax(gap)) + 1)
+            if k_win >= abs_max_k:
+                break
+            if best_k >= 0.5 * k_win or float(np.mean(gap)) < (1.0 / 12.0):
+                k_win = min(abs_max_k, 2 * k_win)
             else:
                 break
 
-        ll_arr = np.maximum.accumulate(np.array(lls, dtype=np.float64))
-        span = float(ll_arr[-1] - ll_arr[0])
-        if span <= 1e-8:
-            k_best = 1
-        else:
-            # Cap-invariant curvature elbow: normalize against the plateau point where marginal gain < 5% of base_jump
-            gains = np.diff(ll_arr)
-            plat = np.where(gains < 0.05 * base_jump)[0]
-            k_end_idx = int(min(len(ks) - 1, max(int(plat[0]) + 1, 5))) if len(plat) > 0 else (len(ks) - 1)
-            ll_w = ll_arr[: k_end_idx + 1]
-            span_w = max(float(ll_w[-1] - ll_w[0]), 1e-12)
-            ll_n = (ll_w - ll_w[0]) / span_w
-            x_n = np.linspace(0.0, 1.0, len(ll_w))
-            k_best = ks[int(np.argmax(ll_n - x_n))]
-        gmm = _FullCellTiedGMM.fit_full_dataset(F_clust, n_components=k_best, reg_covar=reg_cov, n_init=8, seed=self.seed, order=order)
-        return k_best, gmm
+        best_k = max(2, min(best_k, abs_max_k))
+        gmm = _FullCellTiedGMM.fit_full_dataset(
+            F_clust, n_components=best_k, reg_covar=reg_cov, n_init=8, seed=self.seed, order=order
+        )
+        return best_k, gmm
 
     def fit(
         self,

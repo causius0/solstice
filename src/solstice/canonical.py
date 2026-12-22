@@ -28,8 +28,14 @@ def canonical_cell_order(
 
 def is_raw_integer_counts(X: np.ndarray | sp.spmatrix) -> bool:
     """Detect non-negative integer raw counts across all entries (no prefix bias, no max > 30 assay failure)."""
-    vals = X.data if sp.issparse(X) else np.asarray(X).ravel()
-    if len(vals) == 0:
+    if sp.issparse(X):
+        if not getattr(X, "has_canonical_format", True):
+            X = X.copy()
+            X.sum_duplicates()
+        vals = X.data
+    else:
+        vals = np.asarray(X).ravel()
+    if len(vals) == 0 or not np.all(np.isfinite(vals)):
         return False
     min_val = float(np.min(vals))
     if min_val < 0.0:
@@ -51,6 +57,9 @@ def is_binary_count_matrix(X: np.ndarray | sp.spmatrix) -> bool:
     if n_rows == 0 or n_cols == 0:
         return False
     if sp.issparse(X):
+        if not getattr(X, "has_canonical_format", True):
+            X = X.copy()
+            X.sum_duplicates()
         vals = X.data
         if len(vals) == 0:
             return False
@@ -403,7 +412,23 @@ def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int = 100_000, s
         d1, _ = tree.query(sub, k=2, workers=-1)
     else:
         d1, _ = tree.query(c, k=2, workers=-1)
-    h0 = max(float(np.median(d1[:, 1])), 1e-8)
+    if np.any(d1[:, 1] <= 0.0):
+        # Deduplicate exact co-located sites so stacked/co-located cells never collapse h0 to 1e-8
+        u_c = np.unique(c, axis=0)
+        if len(u_c) >= 2:
+            u_tree = cKDTree(u_c)
+            if len(u_c) > sample_for_h0:
+                rng_u = np.random.default_rng(seed)
+                ord_u = canonical_cell_order(u_c)
+                sub_u = u_c[ord_u[rng_u.choice(len(u_c), sample_for_h0, replace=False)]]
+                du, _ = u_tree.query(sub_u, k=2, workers=-1)
+            else:
+                du, _ = u_tree.query(u_c, k=2, workers=-1)
+            h0 = max(float(np.median(du[:, 1])), 1e-8)
+        else:
+            h0 = 1e-8
+    else:
+        h0 = max(float(np.median(d1[:, 1])), 1e-8)
     mins = c.min(axis=0)
     maxs = c.max(axis=0)
     L_omega = float(np.linalg.norm(maxs - mins))

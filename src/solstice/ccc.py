@@ -1,7 +1,7 @@
 """
 Physics-Informed, Confounder-Controlled, Downstream-Verified Causal Cell-Cell Communication (Native 2D, 3D & Multi-Sample).
 
-v0.7.0 Universal Production Architecture (Zero Statistical Regime Switches):
+v0.9.0 Universal Production Architecture:
   1. Matrix-Free Sparse Transcriptome State & Scale-Streamed Cross-Fitted Diffusion:
      Never densifies N x G sparse matrices when N * G > 6.4e7 and streams (ligand, scale)
      fields one scale at a time. Contact-range (is_contact=True) directly applies dec.G0
@@ -13,8 +13,7 @@ v0.7.0 Universal Production Architecture (Zero Statistical Regime Switches):
      paired with exact alpha=0 FWL orthogonalization on instruments and monotone-conservative
      maximization over the 95% profile-REML confidence set of ell. Quadratic forms are evaluated
      natively on the DEC manifold via the guaranteed-PSD, heteroskedastic-guarded SPDE operator
-     Sigma_DEC(ell) = (M + lam^2 K)^-1 M (M + lam^2 K)^-1 (zero FFT aliasing, zero cross-lumen
-     tunneling, full single-cell resolution).
+     Sigma_DEC(ell) = (M + lam^2 K)^-1 M (M + lam^2 K)^-1 (exact SPDE-DEC up to N = 15,000 or ell < 2*dx_fft; 2x zero-padded FFT above).
   3. Dual-Space Matrix-Free All-Gene Score Test (ACAT):
      Evaluates untargeted downstream programs across up to 1,500 pool genes on 100% of cells
      without materializing any dense N x 1,500 residual matrix or checkerboard guard strip,
@@ -1096,7 +1095,7 @@ class _MultiSampleREMLFFT:
         return [(nll_e, h2_e, sig2_e, thr)]
 
     def _quad_form_dispatch(self, s_i: int, eng: _SingleSampleREMLSPDE, V_s: np.ndarray, ei: int) -> np.ndarray:
-        """Use exact SPDE-DEC on the manifold when N <= 15k or ell < 3*dx_fft; Nyquist-resolved 2x FFT otherwise."""
+        """Use exact SPDE-DEC on the manifold when N <= 15k or ell < 2*dx_fft; Nyquist-resolved 2x FFT otherwise."""
         ell = float(eng.ell_grid[ei])
         if eng.N <= 15_000 or ell < 2.0 * eng.dx_fft:
             return self.quad_form_sample_batch(s_i, V_s, ell * eng.lam_spde_scale)
@@ -1459,29 +1458,6 @@ class _MultiSampleREMLFFT:
         return p_acat, float(abs(z_stats[best_j])), float(abs(g_el[best_j]) / max(self.dec.N, 1))
 
 
-def psd_dec_conley_pvalue(
-    dec: SpatialComplex, z: np.ndarray, y: np.ndarray, xi: float | None = None, seed: int = 0
-):
-    """Guaranteed-PSD spatial conditional-variance test with effective-df Student-t."""
-    zs, p2, pp, bs = psd_dec_conley_pvalue_batch(dec, z, np.asarray(y, dtype=np.float64)[:, None], xi=xi, seed=seed)
-    return float(zs[0]), float(p2[0]), float(pp[0]), float(bs[0])
-
-
-def psd_dec_conley_pvalue_batch(
-    dec: SpatialComplex,
-    z: np.ndarray,
-    Y_mat: np.ndarray,
-    xi: float | None = None,
-    mask: np.ndarray | None = None,
-    seed: int = 0,
-    reml_engine: _MultiSampleREMLFFT | None = None,
-):
-    """Vectorized spatial sandwich test using precomputed Harville Woodbury REML + SPDE-DEC."""
-    if reml_engine is None:
-        reml_engine = _MultiSampleREMLFFT(dec, W_geo=None, seed=seed)
-    return reml_engine.test_batch(z, Y_mat, mask=mask)
-
-
 def multiscale_density_basis(coords: np.ndarray, dec: SpatialComplex) -> np.ndarray:
     """Native 2D/3D multiscale nonlinear local cell-density basis (per-sample aware)."""
     N, ndim = dec.N, dec.ndim
@@ -1586,21 +1562,15 @@ def _prepare_sparse_transcriptome_state(
 
     WtX = np.asarray(Wa.T @ X_csr, dtype=np.float64)
     VtWtX = V.T @ WtX
-    UtX = VtWtX / s[:, None]
-    UtX2 = UtX ** 2
-    x_norm2 = np.asarray(X_csr.power(2).sum(axis=0)).ravel().astype(np.float64)
-    perp_norm2 = np.maximum(0.0, x_norm2 - np.sum(UtX2, axis=0))
-
-    alphas = s2_max * np.logspace(-8, 1, 25)
-    gcv_vals = np.empty((len(alphas), G), dtype=np.float64)
-    for ai, a in enumerate(alphas):
-        shrink = s2 / (s2 + a)
-        df = float(np.sum(shrink))
-        denom = max(1.0 - df / N, 1e-3) ** 2
-        rss = perp_norm2 + np.sum(((1.0 - shrink)[:, None] ** 2) * UtX2, axis=0)
-        gcv_vals[ai] = rss / denom
-    best_a = alphas[np.argmin(gcv_vals, axis=0)]
-    Beta = V @ (VtWtX / (s2[:, None] + best_a[None, :]))
+    # Exact alpha = 0 OLS projection matching dense ols_orth_residual (N * G > 6.4e7 is purely a memory switch)
+    x_norm2 = np.zeros(G, dtype=np.float64)
+    _nnz = X_csr.nnz
+    _step = 4_000_000
+    for _i0 in range(0, _nnz, _step):
+        _i1 = min(_nnz, _i0 + _step)
+        _d = X_csr.data[_i0:_i1].astype(np.float64, copy=False)
+        x_norm2 += np.bincount(X_csr.indices[_i0:_i1], weights=_d * _d, minlength=G)
+    Beta = V @ (VtWtX / s2[:, None])
 
     res_norm2 = np.maximum(0.0, x_norm2 - 2.0 * np.sum(Beta * WtX, axis=0) + np.sum(Beta * (G_mat @ Beta), axis=0))
     res_mean = (np.asarray(X_csr.sum(axis=0)).ravel() - Wa.sum(axis=0) @ Beta) / N

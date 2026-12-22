@@ -1,27 +1,10 @@
-"""Matrix-free leave-two-out whole-transcriptome precision co-enrichment (M1).
+"""M1: Exposure-annihilated, transcriptome-partialized specific colocalization.
 
-Implements the exact pair-excluded covariance-whitened off-diagonal operator
-with exposure-null projection in O(N * r + nnz * r) time and O(N * r) memory
-(zero N x N Gram matrices, zero dense Laplacian eigendecomposition):
-
-1. Strict IEEE-754 verified raw-count recovery (raw integers, linear row-scaled
-   CP10k/CPM/median counts, and log1p / log2 / log10 transforms thereof, delegating to
-   solstice.canonical.recover_exact_counts). Binary 0/1, negative, and non-integer
-   continuous inputs fall back cleanly to unit exposure.
-2. Exposure-orthogonal unit-energy residual operator A = P_q diag(e^{-1/2}) X D^{-1},
-   with q = sqrt(e) / ||sqrt(e)|| and field-unit regularization v = 1 + (m - 1) / dof
-   (flat under 0.5x/2x scaling; does not vanish as N grows on small panels).
-3. Matrix-free randomized HMT-SVD (rank r, row-permutation-invariant gene-space
-   sketch) with exact isotropic-tail energy correction and exact 2x2 Woodbury
-   deletion of each tested pair's columns: P_{-2} = P + U M U^T.
-4. Exact symmetric zero-diagonal spatial kernels across scales: symmetrized
-   1-hop contact K_0 = (G_0 + G_0^T) / 2 plus 3-fold cross-fitted symmetric
-   paracrine resolvents K_lam^{cf} = (3/2) sum_f P_f R_lam (I - P_f) (exact
-   zero diagonal without Hutchinson noise), projected onto symmetric
-   zero-diagonal exposure-null matrices via the exact O(N) Frobenius annihilator.
-5. Exact role-swap-symmetric p-value calibration via max(p_left, p_right) using
-   the lower bound of EHW, 1-hop sandwich, and SOLSTICE's composite Harville-
-   Woodbury SPDE-DEC + V_spec REML engine (zero N x N eigenbasis).
+Computes leave-two-out precision-whitened spatial colocalization scores and
+exact B=3 composite REML calibrated p-values. For <= 512 background genes,
+uses exact Cholesky P = I - U_ex U_ex^T with exact diag(P W P); above 512
+genes, uses matrix-free Block-CG for P = v (v I + A A^T)^{-1} paired with
+32 order-invariant canonical-order Rademacher probes for diag(P W P).
 """
 from __future__ import annotations
 
@@ -30,6 +13,7 @@ import scipy.sparse as sp
 from scipy.stats import norm
 
 from .canonical import acat_combine, bh_fdr, is_raw_integer_counts, recover_exact_counts as _canonical_recover_counts
+from .canonical import canonical_cell_order
 from .geometry import SpatialComplex
 
 
@@ -94,42 +78,6 @@ def exposure_annihilator(q: np.ndarray, b: np.ndarray, anchor: int | None = None
     a[p] = ap
     a[mask] = (bm - qm * c) * inv_dm
     return a
-
-
-def _hmt_svd_exposure(
-    N: int,
-    G: int,
-    mm,
-    rmm,
-    k: int,
-    seed: int = 0,
-    n_iter: int = 5,
-    ord_r: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Row-permutation-invariant matrix-free top-k left singular vectors and values of A (N x G)."""
-    k_eff = min(max(int(k), 1), N - 1, G)
-    q_dim = min(k_eff + 16, N - 1, G)
-    rng = np.random.default_rng(seed + 7919)
-    # Gene-space sketch is inherently invariant to row permutations of A
-    Omega = rng.standard_normal((G, q_dim))
-    Q, _ = np.linalg.qr(mm(Omega), mode="reduced")
-    del Omega
-    for _ in range(n_iter):
-        Qz, _ = np.linalg.qr(rmm(Q), mode="reduced")
-        Q, _ = np.linalg.qr(mm(Qz), mode="reduced")
-        del Qz
-    B = rmm(Q).T  # (q_dim, G)
-    Ub, sb, Vtb = np.linalg.svd(B, full_matrices=False)
-    del B
-    U = (Q @ Ub[:, :k_eff]).astype(np.float64, copy=False)
-    s = sb[:k_eff].astype(np.float64, copy=False)
-    V = Vtb[:k_eff, :].T.astype(np.float64, copy=True)
-    # Canonicalize column signs by max-abs loading in gene space (row-perm invariant)
-    for j in range(k_eff):
-        if V[int(np.argmax(np.abs(V[:, j]))), j] < 0.0:
-            U[:, j] *= -1.0
-            V[:, j] *= -1.0
-    return U, s, V
 
 
 def compute_specific_coloc(
@@ -244,57 +192,107 @@ def compute_specific_coloc(
     R_ep = M_ep * inv_cn[u_genes][None, :]
     del M_ep
 
-    # Top-r matrix-free SVD of A = P_q diag(d) X diag(inv_cn)
-    r_eff = min(int(rank), n_val_bg, dof - 1 if dof > 1 else 1)
-    if is_sp:
-        def mm(V):
-            Vs = V * inv_cn_bg[:, None]
-            Z = np.asarray(Xw @ Vs, dtype=np.float64) * d_inv[:, None]
-            return Z - np.outer(q, q @ Z)
+    # Exact zero-rank-truncation P = v * (v I + A A^T)^{-1}:
+    # - When n_val_bg <= 512 (STARmap, BaristaSeq, osmFISH, SeqFISH, Xenium): exact G_bg x G_bg Cholesky
+    #   P = I - U_ex U_ex^T (1e-15 exact diag(P W P), zero CG iterations, zero probe variance).
+    # - When n_val_bg > 512 (full-transcriptome Visium / 100k sparse): exact matrix-free Block-CG
+    #   (1e-7 relative residual, zero rank truncation) + 32 canonical-order Rademacher probes for diag(P W P).
+    inv_cn_bg2 = inv_cn_bg * inv_cn_bg
+    use_exact_gram = (n_val_bg <= 512)
+    U_ex = None
+    Z_pr = None
+    Q_pr = None
+    if use_exact_gram:
+        bg_cols = np.flatnonzero(inv_cn_bg > 0.0)
+        if is_sp:
+            A_bg = Xw[:, bg_cols].toarray().astype(np.float64)
+        else:
+            A_bg = np.asarray(Xw[:, bg_cols], dtype=np.float64).copy()
+        A_bg *= d_inv[:, None]
+        A_bg -= np.outer(q, q @ A_bg)
+        A_bg *= inv_cn_bg[bg_cols][None, :]
+        G_m = A_bg.T @ A_bg
+        G_m = 0.5 * (G_m + G_m.T)
+        G_m[np.diag_indices_from(G_m)] += v
+        L_g = np.linalg.cholesky(G_m)
+        from scipy.linalg import solve_triangular as _st_m1
+        U_ex = _st_m1(L_g, A_bg.T, lower=True, check_finite=False).T  # (N, n_val_bg)
+        del A_bg, G_m, L_g
 
-        def rmm(U):
-            Uc = U - np.outer(q, q @ U)
-            Z = Uc * d_inv[:, None]
-            return np.asarray(Xw.T @ Z, dtype=np.float64) * inv_cn_bg[:, None]
+        def apply_P(B_in: np.ndarray, tol_cg: float = 1e-7, max_it: int = 80) -> np.ndarray:
+            B2 = B_in[:, None] if B_in.ndim == 1 else np.asarray(B_in, dtype=np.float64)
+            out_P = B2 - U_ex @ (U_ex.T @ B2)
+            return out_P[:, 0] if B_in.ndim == 1 else out_P
     else:
-        def mm(V):
-            Vs = V * inv_cn_bg[:, None]
-            Z = np.empty((N, V.shape[1]), dtype=np.float64)
-            r_blk = max(1024, min(16384, int(2.5e7 // max(G, 1))))
-            for r0 in range(0, N, r_blk):
-                r1 = min(N, r0 + r_blk)
-                Z[r0:r1] = (np.asarray(Xw[r0:r1], dtype=np.float64) @ Vs) * d_inv[r0:r1, None]
-            return Z - np.outer(q, q @ Z)
+        if is_sp:
+            def apply_AAt(Z: np.ndarray) -> np.ndarray:
+                Uc = Z - np.outer(q, q @ Z)
+                Zt = np.asarray(Xw.T @ (Uc * d_inv[:, None]), dtype=np.float64) * inv_cn_bg2[:, None]
+                Y_out = np.asarray(Xw @ Zt, dtype=np.float64) * d_inv[:, None]
+                return Y_out - np.outer(q, q @ Y_out)
+        else:
+            r_blk_cg = max(1024, min(16384, int(2.5e7 // max(G, 1))))
+            def apply_AAt(Z: np.ndarray) -> np.ndarray:
+                Uc = Z - np.outer(q, q @ Z)
+                Zt = np.zeros((G, Z.shape[1]), dtype=np.float64)
+                for r0 in range(0, N, r_blk_cg):
+                    r1 = min(N, r0 + r_blk_cg)
+                    Zt += np.asarray(Xw[r0:r1], dtype=np.float64).T @ (Uc[r0:r1] * d_inv[r0:r1, None])
+                Zt *= inv_cn_bg2[:, None]
+                Y_out = np.empty((N, Z.shape[1]), dtype=np.float64)
+                for r0 in range(0, N, r_blk_cg):
+                    r1 = min(N, r0 + r_blk_cg)
+                    Y_out[r0:r1] = (np.asarray(Xw[r0:r1], dtype=np.float64) @ Zt) * d_inv[r0:r1, None]
+                return Y_out - np.outer(q, q @ Y_out)
 
-        def rmm(U):
-            Uc = U - np.outer(q, q @ U)
-            out = np.zeros((G, U.shape[1]), dtype=np.float64)
-            r_blk = max(1024, min(16384, int(2.5e7 // max(G, 1))))
-            for r0 in range(0, N, r_blk):
-                r1 = min(N, r0 + r_blk)
-                Zb = Uc[r0:r1] * d_inv[r0:r1, None]
-                out += np.asarray(Xw[r0:r1], dtype=np.float64).T @ Zb
-            return out * inv_cn_bg[:, None]
+        def apply_P(B_in: np.ndarray, tol_cg: float = 1e-7, max_it: int = 80) -> np.ndarray:
+            """Exact matrix-free P @ B = v * (v I + A A^T)^{-1} B via chunked vectorized Conjugate Gradient."""
+            B2 = B_in[:, None] if B_in.ndim == 1 else np.asarray(B_in, dtype=np.float64)
+            out_P = np.empty_like(B2, dtype=np.float64)
+            c_blk = max(16, min(64, int(4.0e6 // max(N, 1))))
+            for c0 in range(0, B2.shape[1], c_blk):
+                c1 = min(B2.shape[1], c0 + c_blk)
+                Bc = B2[:, c0:c1]
+                qtB = q @ Bc
+                B_perp = Bc - np.outer(q, qtB)
+                bn = np.maximum(np.sqrt(np.sum(B_perp * B_perp, axis=0)), 1e-30)
+                Xc = np.zeros_like(B_perp)
+                Rc = B_perp.copy()
+                Pc = Rc.copy()
+                rs_old = np.sum(Rc * Rc, axis=0)
+                converged = False
+                for _ in range(max_it):
+                    if float(np.max(np.sqrt(rs_old) / bn)) < tol_cg:
+                        converged = True
+                        break
+                    AP = v * Pc + apply_AAt(Pc)
+                    al = rs_old / np.maximum(np.sum(Pc * AP, axis=0), 1e-30)
+                    Xc += Pc * al[None, :]
+                    Rc -= AP * al[None, :]
+                    rs_new = np.sum(Rc * Rc, axis=0)
+                    Pc = Rc + Pc * (rs_new / np.maximum(rs_old, 1e-30))[None, :]
+                    rs_old = rs_new
+                if not converged and float(np.max(np.sqrt(rs_old) / bn)) >= tol_cg:
+                    import warnings as _w_cg
+                    _w_cg.warn(
+                        f"coloc_m1 Block-CG did not reach tol={tol_cg} in {max_it} steps "
+                        f"(max_rel_res={float(np.max(np.sqrt(rs_old) / bn)):.2e})",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                out_P[:, c0:c1] = v * Xc + np.outer(q, qtB)
+            return out_P[:, 0] if B_in.ndim == 1 else out_P
 
-    U_r, s_r, V_r = _hmt_svd_exposure(N, G, mm, rmm, k=r_eff, seed=seed, n_iter=5)
-    V_ep = V_r[u_genes, :].copy()  # (n_u, r_eff)
-    del C_rec, Xw, V_r
-    s2 = s_r * s_r
-    rem_d = max(dof - r_eff, 0)
-    lam_tail = max(0.0, float(n_val_bg - np.sum(s2)) / rem_d) if rem_d > 0 else 0.0
-    alpha = v / (v + lam_tail)
-    w_r = (s2 - lam_tail) / (v + s2)
-    # Note: for a vector y_r = U_r c strictly inside span(U_r), P y_r = U_r ((v / (v + s^2)) * c)!
-    p_eig_r = v / (v + s2)
+        n_probes = 32
+        ord_pr = canonical_cell_order(dec.coords, dec.sample_codes)
+        rng_pr = np.random.default_rng(int(seed) + 271828)
+        Z_ord = rng_pr.choice(np.array([-1.0, 1.0], dtype=np.float64), size=(N, n_probes))
+        Z_pr = np.empty_like(Z_ord)
+        Z_pr[ord_pr] = Z_ord
+        del Z_ord
+        Q_pr = apply_P(Z_pr, tol_cg=1e-4)
 
-    def apply_P(Z: np.ndarray) -> np.ndarray:
-        return alpha * (Z - U_r @ (w_r[:, None] * (U_r.T @ Z)))
-
-    # Coefficients of A_r[:, u_genes] and P @ A_r[:, u_genes] in the U_r basis: (r_eff, n_u)
-    Yr_coef = s_r[:, None] * V_ep.T
-    Ur_coef = p_eig_r[:, None] * Yr_coef
-    Q_ep = apply_P(R_ep)   # (N, n_u)
-    del V_ep
+    Q_ep = apply_P(R_ep)  # exact P @ R_ep (N, n_u)
 
     # Multi-scale exact-symmetric zero-diagonal spatial operators
     K0 = (0.5 * (dec.G0 + dec.G0.T)).tocsr()
@@ -320,15 +318,12 @@ def compute_specific_coloc(
     for si in range(1, min(1 + max_paracrine_scales, len(dec.lams))):
         op_list.append(make_cf_res(float(dec.lams[si])))
 
-    # 1-hop EHW weight + nuisance matrix for REML variance calibration
     d1 = 1.0 + np.asarray(dec.G0.sum(axis=0), dtype=np.float64).ravel()
     isq_d1 = 1.0 / np.sqrt(np.maximum(d1, 1e-12))
-    # Include q in W_coloc alongside W_pure_geo (removes global polynomial/density gradient when estimating (ell, h2))
     if np.allclose(q, q[0], rtol=1e-12, atol=1e-14):
         W_coloc = W_pure_geo
     else:
         W_coloc = np.hstack([W_pure_geo, q[:, None]])
-    # Pre-cache REML block subsamples for W_coloc (reused across all pairs and scales)
     reml_engine._w_fact_cache.clear()
     ep_sd = np.std(R_ep, axis=0)
     R_ep_n = np.where(ep_sd[None, :] > 1e-12, R_ep / np.maximum(ep_sd[None, :], 1e-12), 0.0)
@@ -345,25 +340,27 @@ def compute_specific_coloc(
             X2 = X_in[:, None] if X_in.ndim == 1 else X_in
             return K_fn(X2) + c_off[:, None] * X2 - np.outer(a_off, q @ X2) - np.outer(q, a_off @ X2)
 
-        # Exact diag(P W P) and W @ Ur_ep computed in one chunked pass over U_r (zero extra W_op solves for Ur_ep!)
-        diag_base = np.zeros(N, dtype=np.float64)
-        UtB = np.empty((r_eff, r_eff), dtype=np.float64)
-        WUr_ep = np.zeros((N, len(u_genes)), dtype=np.float64)
-        for c0 in range(0, r_eff, 24):
-            c1 = min(r_eff, c0 + 24)
-            WUc = W_op(U_r[:, c0:c1])
-            wc = w_r[None, c0:c1]
-            diag_base -= 2.0 * np.sum((U_r[:, c0:c1] * wc) * WUc, axis=1)
-            UtB[:, c0:c1] = (U_r.T @ WUc) * wc
-            WUr_ep += WUc @ Ur_coef[c0:c1, :]
-        for c0 in range(0, r_eff, 24):
-            c1 = min(r_eff, c0 + 24)
-            diag_base += np.sum((U_r[:, c0:c1] * w_r[None, c0:c1]) * (U_r @ UtB[c0:c1, :].T), axis=1)
-        diag_base *= alpha * alpha
+        if use_exact_gram:
+            # Exact diag((I - U_ex U_ex^T) W (I - U_ex U_ex^T)) with diag(W) = 0 -> 1e-15 zero-noise!
+            r_ex = U_ex.shape[1]
+            diag_base = np.zeros(N, dtype=np.float64)
+            UtB = np.empty((r_ex, r_ex), dtype=np.float64)
+            for c0 in range(0, r_ex, 24):
+                c1 = min(r_ex, c0 + 24)
+                WUc = W_op(U_ex[:, c0:c1])
+                diag_base -= 2.0 * np.sum(U_ex[:, c0:c1] * WUc, axis=1)
+                UtB[:, c0:c1] = U_ex.T @ WUc
+            for c0 in range(0, r_ex, 24):
+                c1 = min(r_ex, c0 + 24)
+                diag_base += np.sum(U_ex[:, c0:c1] * (U_ex @ UtB[c0:c1, :].T), axis=1)
+            del UtB
+        else:
+            # Order-invariant 32-probe Hutchinson diag(P W P) reusing cached Q_pr across scales (< 25 MB at 100k!)
+            PWQ_pr = apply_P(W_op(Q_pr), tol_cg=1e-4)
+            diag_base = np.mean(Z_pr * PWQ_pr, axis=1)
+            del PWQ_pr
 
-        Zr_ep = apply_P(WUr_ep)
-        del WUr_ep
-        Zq_ep = apply_P(W_op(Q_ep))  # (N, n_u)
+        Zq_ep = apply_P(W_op(Q_ep))  # exact P W P R_ep (N, n_u)
 
         for k0 in range(0, n_p, p_chunk):
             k1 = min(n_p, k0 + p_chunk)
@@ -376,23 +373,29 @@ def compute_specific_coloc(
                 if i == j or not (valid[u_genes[i]] and valid[u_genes[j]]):
                     continue
                 Y = R_ep[:, [i, j]]
-                Yr = U_r @ Yr_coef[:, [i, j]]
-                Ur = U_r @ Ur_coef[:, [i, j]]
-                Zr = Zr_ep[:, [i, j]]
+                Q = Q_ep[:, [i, j]]
                 Zq = Zq_ep[:, [i, j]]
-                # A_r A_r^T - Yr Yr^T is strictly PSD for every rank r -> v I - Yr^T P Yr is strictly SPD!
-                S2 = v * np.eye(2) - Yr.T @ Ur
-                S2 = 0.5 * (S2 + S2.T)
-                ev2, evec2 = np.linalg.eigh(S2)
-                M2 = (evec2 * (1.0 / np.maximum(ev2, 1e-4 * v))[None, :]) @ evec2.T
-                V2 = Ur @ M2
-                C2 = 0.5 * (Yr.T @ Zr + Zr.T @ Yr)  # exact Ur^T W Ur
-                diag_del = diag_base + np.sum(V2 * (2.0 * Zr + V2 @ C2), axis=1)
+                # Only downdate endpoints actually present in background A_bg (honors bg_mask cleanly!)
+                bg_loc = [c_idx for c_idx, g_idx in ((0, u_genes[i]), (1, u_genes[j])) if inv_cn_bg[g_idx] > 0.0]
+                if len(bg_loc) == 0:
+                    diag_del = diag_base
+                    raw = Zq
+                else:
+                    Y_b = Y[:, bg_loc]
+                    Q_b = Q[:, bg_loc]
+                    Zq_b = Zq[:, bg_loc]
+                    nb = len(bg_loc)
+                    Sb = v * np.eye(nb) - Y_b.T @ Q_b
+                    Sb = 0.5 * (Sb + Sb.T)
+                    evb, evecb = np.linalg.eigh(Sb)
+                    Mb = (evecb * (1.0 / np.maximum(evb, 1e-4 * v))[None, :]) @ evecb.T
+                    Vb = Q_b @ Mb
+                    Cb = 0.5 * (Y_b.T @ Zq_b + Zq_b.T @ Y_b)
+                    diag_del = diag_base + np.sum(Vb * (2.0 * Zq_b + Vb @ Cb), axis=1)
+                    gb = Mb @ (Q_b.T @ Y)
+                    raw = Zq + Zq_b @ gb + Vb @ (Y_b.T @ Zq + Cb @ gb)
                 ak = exposure_annihilator(q, -diag_del * q, anchor=q_anchor)
                 bk = 2.0 * q * ak - diag_del
-                # (P + V2 Ur^T) W (P + V2 Ur^T) Y, using Ur^T W Q = Yr^T Zq and Yr^T Y = Ur^T ...
-                g2 = M2 @ (Ur.T @ Y)
-                raw = Zq + Zr @ g2 + V2 @ (Yr.T @ Zq + C2 @ g2)
                 Bk = raw + bk[:, None] * Y - np.outer(q, ak @ Y) - np.outer(ak, q @ Y)
                 lk, rk = Bk[:, 0], Bk[:, 1]
                 Lc[:, off] = lk
@@ -435,11 +438,11 @@ def compute_specific_coloc(
                 )
                 p_scales[k, si] = max(float(p_lb[off]), float(pp1[0]), float(pp2[0]))
 
-        del Zr_ep, Zq_ep
+        del Zq_ep
 
     reml_engine._w_fact_cache.clear()
     with np.errstate(divide="ignore", invalid="ignore"):
         p_comb = np.array([float(acat_combine(np.clip(p_scales[k], 1e-300, 0.99))) for k in range(n_p)], dtype=np.float64)
     q_comb = bh_fdr(p_comb)
     pred_best = np.max(pred_scales, axis=1)
-    return pred_best, p_comb, q_comb, {"mode": rec_mode, "rank": r_eff, "v": v, "n_scales": n_s, "is_count": is_count}
+    return pred_best, p_comb, q_comb, {"mode": rec_mode, "rank": n_val_bg, "v": v, "n_scales": n_s, "is_count": is_count}
