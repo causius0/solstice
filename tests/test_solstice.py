@@ -2100,3 +2100,157 @@ def test_v090_coloc_m1_bg_mask_bruteforce_parity():
         lk = B_del @ A[:, gi]; rk = B_del @ A[:, gj]
         sc_ref = 0.5 * (float(lk @ A[:, gj]) + float(rk @ A[:, gi])) / np.sqrt(max(float((lk @ lk) * (rk @ rk)), 1e-30))
         assert abs(float(sc[k]) - sc_ref) < 1e-11, f"pair {(gi, gj)}: got {sc[k]} vs ref {sc_ref}"
+
+
+def test_v0100_dual_n_coloc_parity_and_islet_organoid_h0():
+    """Dual N<=5k Cholesky matches brute-force at G=520; 300x12-cell islets, distant organoids, and stray cells keep true h0."""
+    from solstice.coloc_m1 import compute_specific_coloc, exposure_annihilator
+    from solstice.ccc import _MultiSampleREMLFFT, _spatial_poly_basis, multiscale_density_basis, _canonical_lex_order
+    rng = np.random.default_rng(1001)
+    gx, gy = np.meshgrid(np.arange(10, dtype=float), np.arange(10, dtype=float))
+    c2 = np.column_stack([gx.ravel(), gy.ravel()])
+    N, G = len(c2), 520
+    X = sp.csr_matrix(rng.poisson(1.5, (N, G)).astype(np.float32))
+    dec2 = SpatialComplex(c2, device="cpu", seed=0)
+    Wg = np.hstack([np.ones((N, 1)), _spatial_poly_basis(dec2), multiscale_density_basis(c2, dec2)])
+    reml = _MultiSampleREMLFFT(dec2, W_geo=Wg, seed=0)
+    f = np.empty(N, np.int64); f[_canonical_lex_order(c2)] = rng.integers(0, 3, N)
+    bg_mask = np.ones(G, dtype=bool); bg_mask[0] = False; bg_mask[2] = False
+    prs = np.array([[0, 1], [3, 4]], dtype=np.int64)
+    sc, pv, qv, _ = compute_specific_coloc(dec2, X, prs, reml, f, Wg, max_paracrine_scales=0, seed=0, bg_mask=bg_mask)
+    assert np.all(np.isfinite(sc)) and np.all(np.isfinite(pv))
+    Xd = X.toarray().astype(np.float64)
+    L_exp = np.maximum(Xd.sum(axis=1), 1e-12)
+    q = np.sqrt(L_exp); q /= np.linalg.norm(q); d_inv = 1.0 / np.sqrt(L_exp)
+    A = Xd * d_inv[:, None]; A -= np.outer(q, q @ A)
+    A /= np.maximum(np.linalg.norm(A, axis=0)[None, :], 1e-30)
+    K0 = (0.5 * (dec2.G0 + dec2.G0.T)).toarray()
+    q_anchor = int(np.argmax(q))
+    a_off = exposure_annihilator(q, K0 @ q, anchor=q_anchor)
+    W0 = K0 + np.diag(2.0 * q * a_off) - np.outer(a_off, q) - np.outer(q, a_off)
+    v_reg = 1.0 + (int(bg_mask.sum()) - 1.0) / float(N - 1)
+    for k, (gi, gj) in enumerate(prs):
+        keep = bg_mask.copy(); keep[gi] = False; keep[gj] = False
+        P_del = v_reg * np.linalg.inv(v_reg * np.eye(N) + A[:, keep] @ A[:, keep].T)
+        M_del = P_del @ W0 @ P_del; d_del = np.diag(M_del)
+        ak = exposure_annihilator(q, -d_del * q, anchor=q_anchor)
+        B_del = M_del + np.diag(2.0 * q * ak - d_del) - np.outer(q, ak) - np.outer(ak, q)
+        lk = B_del @ A[:, gi]; rk = B_del @ A[:, gj]
+        sc_ref = 0.5 * (float(lk @ A[:, gj]) + float(rk @ A[:, gi])) / np.sqrt(max(float((lk @ lk) * (rk @ rk)), 1e-30))
+        assert abs(float(sc[k]) - sc_ref) < 1e-11
+    # Permanent regression guards: 300 x 12-cell islets (spacing ~0.54, gap 151), two 200-um organoids, stray 1e9 cell!
+    ix, iy = np.meshgrid(np.arange(15, dtype=float) * 151.0, np.arange(20, dtype=float) * 151.0)
+    centers = np.column_stack([ix.ravel(), iy.ravel()])  # 300 islets
+    islets = np.vstack([ctr[None, :] + rng.uniform(0.0, 2.5, (12, 2)) for ctr in centers])
+    dec_isl = SpatialComplex(islets, device="cpu", seed=0)
+    assert 0.2 <= dec_isl.h0 <= 1.2, f"300x12-cell islets corrupted h0={dec_isl.h0}"
+    org1 = rng.uniform(0.0, 200.0, (250, 2))
+    org2 = rng.uniform(0.0, 200.0, (250, 2)) + np.array([22000.0, 10000.0])
+    dec_org = SpatialComplex(np.vstack([org1, org2]), device="cpu", seed=0)
+    assert 2.0 <= dec_org.h0 <= 25.0, f"Distant organoids corrupted h0={dec_org.h0}"
+    dec_st = SpatialComplex(np.vstack([org1, np.array([[1e9, 1e9]])]), device="cpu", seed=0)
+    assert 2.0 <= dec_st.h0 <= 25.0, f"Stray 1e9 cell corrupted h0={dec_st.h0}"
+
+
+def test_v0100_multisample_noncount_bennett_nnz1_and_3d_coarsen_warning():
+    """Multi-sample non-count Bennett masks single-cell sample spikes; 3D NyquistGrid warns on coarsening."""
+    import warnings as _w
+    from solstice import find_svgs
+    from solstice.geometry import NyquistGrid
+    rng = np.random.default_rng(1002)
+    gx, gy = np.meshgrid(np.arange(25, dtype=float), np.arange(25, dtype=float))
+    c_s = np.column_stack([gx.ravel(), gy.ravel()])
+    coords = np.vstack([c_s, c_s])
+    samples = np.array([0] * len(c_s) + [1] * len(c_s))
+    X = rng.normal(0.0, 0.05, size=(len(coords), 20)).astype(np.float32)
+    X[:len(c_s), 0] = 0.0; X[312, 0] = 25.0
+    dec = SpatialComplex(coords, samples=samples, device="cpu", seed=0)
+    res = find_svgs(dec, X, seed=0)
+    assert float(res.pvals[0]) > 0.10
+    c3 = rng.uniform(0.0, 200.0, size=(120, 3))
+    with _w.catch_warnings(record=True) as caught:
+        _w.simplefilter("always")
+        ng = NyquistGrid(c3, h0=1.0, L_omega=300.0, max_dim=64)
+        assert ng.dx > 1.0
+        assert any(issubclass(x.category, UserWarning) and "coarsening" in str(x.message) for x in caught)
+
+
+def test_v0100_depth_invariant_x_solstice_and_zero_drift_transform():
+    """BV exposure-ratio X_solstice eliminates 3x-thinning batch separation and preserves exact zero-drift transform()."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import cross_val_score
+    rng = np.random.default_rng(1012)
+    gx, gy = np.meshgrid(np.arange(20, dtype=float), np.arange(20, dtype=float))
+    c_s = np.column_stack([gx.ravel(), gy.ravel()])
+    y_dom = (c_s[:, 0] >= 10.0).astype(int) + 2 * (c_s[:, 1] >= 10.0).astype(int)
+    rates = np.full((len(c_s), 60), 1.5)
+    for k in range(4):
+        rates[y_dom == k, k * 10 : (k + 1) * 10] = 6.0
+    X_A = sp.csr_matrix(rng.poisson(rates).astype(np.float32))
+    X_B = sp.csr_matrix(rng.binomial(X_A.toarray().astype(np.int64), 1.0 / 3.0).astype(np.float32))
+    X_2 = sp.vstack([X_A, X_B]).tocsr(); c_2 = np.vstack([c_s, c_s]); samp = np.array([0] * len(c_s) + [1] * len(c_s))
+    m = SOLSTICE(device="cpu", seed=0)
+    dr = m.fit(X_2, c_2, samples=samp, n_domains=4)
+    En = dr.embedding_bv / np.maximum(np.linalg.norm(dr.embedding_bv, axis=1, keepdims=True), 1e-12)
+    auc = float(np.mean(cross_val_score(LogisticRegression(max_iter=300), En, samp, cv=5, scoring="roc_auc")))
+    assert auc < 0.65, f"X_solstice leaked 3x depth thinning: auc={auc:.4f}"
+    tr = m.transform(X_2, c_2, samples_new=samp)
+    assert np.max(np.abs(tr.embedding_bv - dr.embedding_bv)) < 1e-6
+    assert np.max(np.abs(tr.embedding_h1 - dr.embedding_h1)) < 1e-6
+    assert np.array_equal(tr.domains, dr.domains)
+
+
+def test_v0100_multithreaded_transform_and_empty_cell_zero_everywhere():
+    """Concurrent transform() across 8 threads is bit-identical; zero-count cells map to 0 both isolated and inside a slide."""
+    from concurrent.futures import ThreadPoolExecutor
+    rng = np.random.default_rng(1020)
+    gx, gy = np.meshgrid(np.arange(16, dtype=float), np.arange(16, dtype=float))
+    c = np.column_stack([gx.ravel(), gy.ravel()])
+    rates = np.full((len(c), 40), 1.5); rates[c[:, 0] >= 8.0, :10] = 6.0
+    X0 = sp.csr_matrix(rng.poisson(rates).astype(np.float32))
+    m = SOLSTICE(device="cpu", seed=0)
+    m.fit(X0, c, n_domains=2)
+    assert not hasattr(m.domain_model_, "_last_U_bv_raw")
+    slides = [sp.csr_matrix(rng.poisson(rates * (0.5 + 0.3 * i)).astype(np.float32)) for i in range(4)]
+    refs = [m.transform(Xs, c).embedding_bv.copy() for Xs in slides]
+    def _worker(idx):
+        return idx % 4, m.transform(slides[idx % 4], c).embedding_bv
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for s_id, emb in ex.map(_worker, range(24)):
+            assert np.max(np.abs(emb - refs[s_id])) == 0.0
+    tr_z1 = m.transform(sp.csr_matrix((1, 40), dtype=np.float32), np.array([[0.0, 0.0]]))
+    assert float(np.linalg.norm(tr_z1.embedding_bv)) == 0.0
+    c25 = np.column_stack([g.ravel() for g in np.meshgrid(np.arange(5, dtype=float), np.arange(5, dtype=float))])
+    tr_z25 = m.transform(sp.csr_matrix((25, 40), dtype=np.float32), c25)
+    assert float(np.max(np.abs(tr_z25.embedding_bv))) == 0.0
+    X_patch = X0.tolil(); X_patch[:10, :] = 0.0; X_patch = X_patch.tocsr()
+    tr_p = m.transform(X_patch, c)
+    assert float(np.max(np.abs(tr_p.embedding_bv[:10]))) == 0.0
+
+
+def test_v0100_single_csr_count_and_noncount_float64_parity_and_tiny_sparse_crossfit():
+    """Single-CSR moments match X_csc to <1e-11 for both count and float32 non-count matrices; tiny sparse returns K=1."""
+    from solstice.domains import DomainModel, _PoissonPearsonMatrix
+    gx, gy = np.meshgrid(np.arange(72, dtype=float), np.arange(72, dtype=float))
+    c = np.column_stack([gx.ravel(), gy.ravel()])
+    dec = SpatialComplex(c, device="cpu", seed=0)
+    dm = DomainModel(seed=0)
+    X_sp = sp.random(len(c), 20, density=0.3, format="csr", random_state=42, dtype=np.float32)
+    X_sp.data[:] = (X_sp.data * 100.0 + 500.0).astype(np.float32)
+    mu_csr, _, w_csr = dm._compute_spatial_gene_weights(dec, X_sp, X_csc=None)
+    mu_csc, _, w_csc = dm._compute_spatial_gene_weights(dec, X_sp, X_csc=X_sp.tocsc())
+    assert np.max(np.abs(mu_csr - mu_csc)) < 1e-11
+    assert np.max(np.abs(w_csr - w_csc)) < 1e-11
+    rng = np.random.default_rng(1041)
+    X_cnt = sp.csr_matrix(rng.poisson(1.2, (len(c), 24)).astype(np.float32))
+    Xp_csr = _PoissonPearsonMatrix(X_cnt, dec.sample_indices)
+    assert Xp_csr.X_csc is None
+    mu_c1, _, w_c1 = dm._compute_spatial_gene_weights(dec, Xp_csr)
+    Xp_csc = _PoissonPearsonMatrix(X_cnt, dec.sample_indices)
+    Xp_csc.X_csc = X_cnt.tocsc()
+    mu_c2, _, w_c2 = dm._compute_spatial_gene_weights(dec, Xp_csc)
+    assert np.max(np.abs(mu_c1 - mu_c2)) < 1e-11
+    assert np.max(np.abs(w_c1 - w_c2)) < 1e-11
+    c_sm = c[:80]
+    X_tiny = sp.lil_matrix((80, 10), dtype=np.float32); X_tiny[0, 0] = 3.0; X_tiny[1, 1] = 3.0
+    assert SOLSTICE(device="cpu", seed=0).fit(X_tiny.tocsr(), c_sm, n_domains=None).n_domains == 1

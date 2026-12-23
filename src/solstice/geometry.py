@@ -1117,10 +1117,18 @@ class NyquistGrid:
                     ]
                     self._welch_tiles.append((c_ids, c_idx, c_w))
             else:
-                # 3D Welch fallback: scale dx smoothly if 3D volume is huge
+                # 3D Welch fallback: scale dx smoothly if 3D volume is huge (warn explicitly!)
+                import warnings as _w_3d
                 self.use_welch = False
                 scale = max_dim / float(np.max(dims))
+                old_dx = self.dx
                 self.dx /= scale
+                _w_3d.warn(
+                    f"NyquistGrid 3D volume exceeded max_dim={max_dim}; coarsening voxel spacing "
+                    f"dx from {old_dx:.4g} to {self.dx:.4g} ({1.0/scale:.2f}x).",
+                    UserWarning,
+                    stacklevel=2,
+                )
                 dims = np.ceil(span / self.dx).astype(int) + 4
                 self.shape = tuple(int(((d + 7) // 8) * 8) for d in dims)
 

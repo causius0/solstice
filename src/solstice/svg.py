@@ -626,11 +626,9 @@ def find_svgs(
         kn = np.sqrt(gr.k2)
         k_nyq_s = 0.5 / gr.dx
         k_hi_s = min(0.45 / gr.h0, 0.90 * k_nyq_s)
-        kv_base = (kn > 1.0 / (gr.L_omega + 1e-8)) & (kn <= k_hi_s) & gr.unique_mask
-        kv_c = kv_base & (~gr.real_mask)
-        kv_r = kv_base & gr.real_mask
+        # k_hi_s <= 0.90 * k_nyq_s strictly excludes DC (kn=0) and Nyquist real modes (kn>=k_nyq_s)
+        kv_c = (kn > 1.0 / (gr.L_omega + 1e-8)) & (kn <= k_hi_s) & gr.unique_mask & (~gr.real_mask)
         nm_c = int(np.sum(kv_c))
-        nm_r = int(np.sum(kv_r))
         P_null = np.zeros_like(gr.k2)
         P_null_sq = np.zeros_like(gr.k2) if gr.use_welch else None
         for p_i in range(n_half):
@@ -641,14 +639,15 @@ def find_svgs(
                 P_null_sq += p1 * p1 + p2 * p2
         P_null /= float(n_tot_p)
         k_bins = np.linspace(0.0, min(0.5 / gr.h0, k_nyq_s), 40)
-        P_rad = np.full_like(gr.k2, float(np.median(P_null[kv_base])) if np.any(kv_base) else 1.0)
+        P_rad = np.full_like(gr.k2, float(np.median(P_null[kv_c])) if nm_c > 0 else 1.0)
         for bi in range(len(k_bins) - 1):
             mb = (kn >= k_bins[bi]) & (kn < k_bins[bi + 1])
-            if np.any(mb):
-                P_rad[mb] = float(np.mean(P_null[mb]))
+            mb_u = mb & gr.unique_mask
+            if np.any(mb_u):
+                P_rad[mb] = float(np.mean(P_null[mb_u]))
         P_rad = np.maximum(P_rad, 1e-12)
 
-        alpha_c = alpha_r = None
+        alpha_c = None
         if gr.use_welch and P_null_sq is not None:
             P_null_sq /= float(n_tot_p)
             bessel = float(n_tot_p) / max(float(n_tot_p - 1), 1.0)
@@ -662,10 +661,7 @@ def find_svgs(
                     if int(np.sum(mb)) >= 16:
                         a_grid_c[mb] = float(np.clip((np.mean(P_null[mb]) ** 2) / max(np.mean(var_P[mb]), 1e-24), 1.0, max_a))
                 alpha_c = a_grid_c[kv_c]
-            if nm_r > 0:
-                a_glob_r = float(np.clip((np.mean(P_null[kv_r]) ** 2) / max(np.mean(var_P[kv_r]), 1e-24), 0.5, max_a))
-                alpha_r = np.full(nm_r, a_glob_r, dtype=np.float64)
-        whittle_specs.append((gr, idx_s, kv_c, kv_r, nm_c, nm_r, P_rad, alpha_c, alpha_r))
+        whittle_specs.append((gr, idx_s, kv_c, nm_c, P_rad, alpha_c))
 
     n_comp = 2 * len(lams) + 1
     is_sp = sp.issparse(X)
@@ -983,7 +979,9 @@ def find_svgs(
                         phat = np.mean(Ib, axis=0, keepdims=True)
                     else:
                         phat = np.empty_like(Ib)
-                        for idx_s in dec.sample_indices:
+                        for s_i, idx_s in enumerate(dec.sample_indices):
+                            if ok_by_s is not None:
+                                Ib[idx_s] *= ok_by_s[s_i][None, :]
                             phat[idx_s] = np.mean(Ib[idx_s], axis=0, keepdims=True)
                     del Xb
                     GI_curr = dec.solve_resolvent(Ib, float(lams[0]))
@@ -1024,7 +1022,7 @@ def find_svgs(
                         for j in range(gb)
                     ])
 
-                if meta["L_top"] >= 16.0:
+                if meta["L_top"] > 0.0:
                     zmax_rin = np.max(np.abs(Bi) / meta["sig_eff"][:, None], axis=0)
                     pk_rin = np.array([
                         gkf_exact_metric_pvalue(zmax_rin[j], meta["L_top"], dec.area, dec.perim, ndim=ndim)
@@ -1079,31 +1077,18 @@ def find_svgs(
                 if not valid_col[j]:
                     continue
                 ps_samp = []
-                for s_w, (gr, idx_s, kv_c, kv_r, nm_c, nm_r, P_rad, alpha_c, alpha_r) in enumerate(whittle_specs):
+                for s_w, (gr, idx_s, kv_c, nm_c, P_rad, alpha_c) in enumerate(whittle_specs):
                     if ok_by_s is not None and ok_by_s[s_w, j] <= 0.0:
                         continue
-                    if nm_c + nm_r == 0:
+                    if nm_c == 0:
                         continue
                     Sg = gr.power_spectrum_1d(R_whit[idx_s, j]) / P_rad
-                    p_modes = []
-                    if nm_c > 0:
-                        if gr.use_welch and alpha_c is not None:
-                            p1_c = float(np.min(gamma.sf(Sg[kv_c], a=alpha_c, scale=1.0 / alpha_c)))
-                        else:
-                            s_max_c = float(np.max(Sg[kv_c]))
-                            p1_c = float(np.exp(-min(s_max_c, 700.0)))
-                        p_modes.append(_sidak_from_min_p(p1_c, nm_c))
-                    if nm_r > 0:
-                        if gr.use_welch and alpha_r is not None:
-                            p1_r = float(np.min(gamma.sf(Sg[kv_r], a=alpha_r, scale=1.0 / alpha_r)))
-                        else:
-                            s_max_r = float(np.max(Sg[kv_r]))
-                            p1_r = float(2.0 * norm.sf(np.sqrt(max(s_max_r, 0.0))))
-                        p_modes.append(_sidak_from_min_p(p1_r, nm_r))
-                    if len(p_modes) == 1:
-                        ps_samp.append(p_modes[0])
-                    elif len(p_modes) == 2:
-                        ps_samp.append(float(acat_combine(np.array(p_modes))))
+                    if gr.use_welch and alpha_c is not None:
+                        p1_c = float(np.min(gamma.sf(Sg[kv_c], a=alpha_c, scale=1.0 / alpha_c)))
+                    else:
+                        s_max_c = float(np.max(Sg[kv_c]))
+                        p1_c = float(np.exp(-min(s_max_c, 700.0)))
+                    ps_samp.append(_sidak_from_min_p(p1_c, nm_c))
                 if ps_samp:
                     pw = ps_samp[0] if len(ps_samp) == 1 else float(acat_combine(np.array(ps_samp)))
                     P_all_cur[-1, g0 + j] = pw

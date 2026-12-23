@@ -98,7 +98,7 @@ def compute_specific_coloc(
     """Compute matrix-free M1 leave-two-out whitened off-diagonal co-enrichment across scales.
 
     Returns (spec_score, spec_p_val, spec_q_val, meta) of length len(pair_indices).
-    Never allocates an N x N matrix or densifies a large sparse X.
+    Uses exact G x G Cholesky (<= 512 bg genes), exact N x N dual Cholesky (N <= 5,000), or matrix-free Block-CG (N > 5,000).
     """
     N, G = X.shape
     p_arr = np.asarray(pair_indices, dtype=np.int64)
@@ -199,7 +199,9 @@ def compute_specific_coloc(
     #   (1e-7 relative residual, zero rank truncation) + 32 canonical-order Rademacher probes for diag(P W P).
     inv_cn_bg2 = inv_cn_bg * inv_cn_bg
     use_exact_gram = (n_val_bg <= 512)
+    use_exact_dual_n = (not use_exact_gram) and (N <= 5_000)
     U_ex = None
+    P_ex = None
     Z_pr = None
     Q_pr = None
     if use_exact_gram:
@@ -223,6 +225,46 @@ def compute_specific_coloc(
             B2 = B_in[:, None] if B_in.ndim == 1 else np.asarray(B_in, dtype=np.float64)
             out_P = B2 - U_ex @ (U_ex.T @ B2)
             return out_P[:, 0] if B_in.ndim == 1 else out_P
+    elif use_exact_dual_n:
+        # Exact N x N Cholesky P = v * (v I + A A^T)^{-1} for Visium / STARmap (N <= 5,000, G > 512):
+        # Exact contact-scale apply_P and diag(P W P); pays off on larger pair lists (~200 pairs) vs Block-CG.
+        if is_sp:
+            X_sc = (sp.diags(d_inv) @ Xw) @ sp.diags(inv_cn_bg)
+            G_raw = (X_sc @ X_sc.T).toarray().astype(np.float64, copy=False)
+            del X_sc
+            gq = G_raw @ q
+            qgq = float(q @ gq)
+            K_nn = G_raw - np.outer(gq, q) - np.outer(q, gq) + qgq * np.outer(q, q)
+            del G_raw
+        else:
+            K_nn = np.zeros((N, N), dtype=np.float64)
+            c_blk_n = max(256, min(2048, int(2.5e7 // max(N, 1))))
+            for g0 in range(0, G, c_blk_n):
+                g1 = min(G, g0 + c_blk_n)
+                Ab = np.asarray(Xw[:, g0:g1], dtype=np.float64) * d_inv[:, None]
+                Ab -= np.outer(q, q @ Ab)
+                Ab *= inv_cn_bg[g0:g1][None, :]
+                K_nn += Ab @ Ab.T
+        K_nn = 0.5 * (K_nn + K_nn.T)
+        K_nn[np.diag_indices_from(K_nn)] += v
+        from scipy.linalg import cho_factor as _cf_m1, cho_solve as _cs_m1
+        P_ex = v * _cs_m1(_cf_m1(K_nn, lower=True, check_finite=False), np.eye(N, dtype=np.float64), check_finite=False)
+        del K_nn
+
+        def apply_P(B_in: np.ndarray, tol_cg: float = 1e-7, max_it: int = 80) -> np.ndarray:
+            B2 = B_in[:, None] if B_in.ndim == 1 else np.asarray(B_in, dtype=np.float64)
+            out_P = P_ex @ B2
+            return out_P[:, 0] if B_in.ndim == 1 else out_P
+
+        # 32 canonical-order probes for paracrine scales si >= 1 (exact 1e-15 contact diag at si=0!)
+        n_probes = 32
+        ord_pr = canonical_cell_order(dec.coords, dec.sample_codes)
+        rng_pr = np.random.default_rng(int(seed) + 271828)
+        Z_ord = rng_pr.choice(np.array([-1.0, 1.0], dtype=np.float64), size=(N, n_probes))
+        Z_pr = np.empty_like(Z_ord)
+        Z_pr[ord_pr] = Z_ord
+        del Z_ord
+        Q_pr = P_ex @ Z_pr
     else:
         if is_sp:
             def apply_AAt(Z: np.ndarray) -> np.ndarray:
@@ -354,8 +396,11 @@ def compute_specific_coloc(
                 c1 = min(r_ex, c0 + 24)
                 diag_base += np.sum(U_ex[:, c0:c1] * (U_ex @ UtB[c0:c1, :].T), axis=1)
             del UtB
+        elif use_exact_dual_n and si == 0:
+            # Exact 1e-15 contact diag(P W P) via one sparse-dense K0 @ P_ex!
+            diag_base = np.einsum("ij,ji->i", P_ex, W_op(P_ex))
         else:
-            # Order-invariant 32-probe Hutchinson diag(P W P) reusing cached Q_pr across scales (< 25 MB at 100k!)
+            # Order-invariant Hutchinson diag(P W P) reusing cached Q_pr across paracrine scales (32 probes; exact diag at si=0 for N<=5k)
             PWQ_pr = apply_P(W_op(Q_pr), tol_cg=1e-4)
             diag_base = np.mean(Z_pr * PWQ_pr, axis=1)
             del PWQ_pr
